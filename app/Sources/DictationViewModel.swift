@@ -353,6 +353,7 @@ final class DictationViewModel: ObservableObject {
 
     private var recorder: AudioRecorder?
     private(set) var activeID: UUID?
+    private var loggedDictationEndIDs: Set<UUID> = []
     private var activeDictationMode: SharedConfig.DictationMode?
     private var unifiedStopRequestedSessionID: UUID?
     private var stopInFlightSessionID: UUID?
@@ -663,7 +664,7 @@ final class DictationViewModel: ObservableObject {
             pending.resolvedServer = server
             if !FailedJobStore.shared.updatePending(pending) {
                 FileLogger.shared.error(.app, "Could not persist resolved transcription server",
-                                        payload: ["jobId": jobId.uuidString])
+                                        payload: ["jobId": jobId.uuidString], session: .init(id: jobId))
             }
         }
         if let server {
@@ -743,10 +744,12 @@ final class DictationViewModel: ObservableObject {
         FileLogger.shared.debug(.app, "snapshot file written",
                                 payload: ["status": status.rawValue,
                                           "rev": snapshotRevision,
-                                          "id": String(activeID.uuidString.prefix(8))])
+                                          "id": String(activeID.uuidString.prefix(8))],
+                                session: .init(id: activeID), eventTimestamp: payload.timestamp)
         SharedConfig.setDictationSnapshot(payload)
         if status == .cancelled || status == .completed || status == .error {
             SharedConfig.clearPendingDictationCancel(matching: activeID)
+            logDictationEnd(id: activeID, outcome: status.rawValue, at: payload.timestamp)
         }
         return true
     }
@@ -772,7 +775,15 @@ final class DictationViewModel: ObservableObject {
         SharedConfig.setSnapshotFile(payload)
         SharedConfig.setDictationSnapshot(payload)
         SharedConfig.clearPendingDictationCancel(matching: id)
+        logDictationEnd(id: id, outcome: status.rawValue, at: payload.timestamp)
         DarwinNotifier.post(SharedConfig.Defaults.darwinStateChangedNotificationName)
+    }
+
+    private func logDictationEnd(id: UUID, outcome: String, at timestamp: Date = Date()) {
+        guard loggedDictationEndIDs.insert(id).inserted else { return }
+        FileLogger.shared.info(.transcription, "dictation ended",
+                               session: .init(id: id, lifecycle: .end(.dictation, outcome: outcome)),
+                               eventTimestamp: timestamp)
     }
 
     private func isDetachedReplacementFinalization(_ id: UUID) -> Bool {
@@ -1032,7 +1043,7 @@ final class DictationViewModel: ObservableObject {
                 FileLogger.shared.debug(.app, "late background upload reconciliation deferred", payload: [
                     "jobId": id.uuidString,
                     "error": error.localizedDescription
-                ])
+                ], session: .init(id: id))
             }
         }
     }
@@ -1323,7 +1334,7 @@ final class DictationViewModel: ObservableObject {
             "jobId": id.uuidString,
             "recordSaved": recordSaved,
             "audioExists": audioExists
-        ])
+        ], session: .init(id: id))
         return recordSaved
     }
 
@@ -1332,12 +1343,12 @@ final class DictationViewModel: ObservableObject {
         guard FailedJobStore.shared.removePersisted(jobId: id) else {
             FileLogger.shared.error(.transcription, "Delivered failed-job record cleanup failed", payload: [
                 "jobId": id.uuidString
-            ])
+            ], session: .init(id: id))
             return
         }
         FileLogger.shared.info(.transcription, "Delivered failed-job record cleanup complete", payload: [
             "jobId": id.uuidString
-        ])
+        ], session: .init(id: id))
     }
 
     private func replacementFinalizationTimeRemaining(for id: UUID) -> TimeInterval {
@@ -1356,11 +1367,11 @@ final class DictationViewModel: ObservableObject {
         if stopInFlightSessionID == id {
             FileLogger.shared.debug(.transcription, "replacement joining prior stop", payload: [
                 "jobId": id.uuidString
-            ])
+            ], session: .init(id: id))
         } else {
             FileLogger.shared.info(.transcription, "replacement finalizing prior dictation", payload: [
                 "jobId": id.uuidString
-            ])
+            ], session: .init(id: id))
             Task { @MainActor [weak self] in
                 await self?.stop(expectedID: id)
             }
@@ -1416,7 +1427,12 @@ final class DictationViewModel: ObservableObject {
         }
         streamConnectGraceSessionID = nil
         SharedConfig.clearPendingDictationCancel(exceptSessionID: id)
+        if let priorID = priorSessionIDToPreserve, priorID != id {
+            logDictationEnd(id: priorID, outcome: "replaced")
+        }
         activeID = id
+        FileLogger.shared.info(.transcription, "dictation accepted",
+                               session: .init(id: id, lifecycle: .start(.dictation)))
         activeDictationMode = mode
         unifiedStopRequestedSessionID = nil
         streamReconnectAttemptedSessionID = nil
@@ -1449,7 +1465,7 @@ final class DictationViewModel: ObservableObject {
         if await shouldAbortStartingSession(id) { return }
         FileLogger.shared.info(.transcription, "dictation connecting", payload: [
             "id": id.uuidString
-        ])
+        ], session: .init(id: id))
 
         let unifiedServerBaseURL = mode == .unifiedStream
             ? SharedConfig.unifiedStreamServerBaseURL()
@@ -1458,7 +1474,7 @@ final class DictationViewModel: ObservableObject {
         if mode == .unifiedStream {
             guard !unifiedServerBaseURL.isEmpty else {
                 FileLogger.shared.info(.transcription,
-                                       "unified stream mode rejected — server URL not configured")
+                                       "unified stream mode rejected — server URL not configured", session: .init(id: id))
                 phase = .error(
                     "Set the unified server URL in Settings → Dictation before using this mode.")
                 return
@@ -1520,7 +1536,7 @@ final class DictationViewModel: ObservableObject {
         FileLogger.shared.info(.transcription, "dictation start", payload: [
             "id": id.uuidString,
             "mode": modeName
-        ])
+        ], session: .init(id: id))
 
         // Check microphone permission before attempting to record
         switch AVAudioSession.sharedInstance().recordPermission {
@@ -1580,7 +1596,7 @@ final class DictationViewModel: ObservableObject {
             }
 
         case .stream:
-            FileLogger.shared.info(.transcription, "start mode: stream")
+            FileLogger.shared.info(.transcription, "start mode: stream", session: .init(id: id))
 
             streamConnectTask?.cancel()
             streamConnectTask = nil
@@ -1621,11 +1637,13 @@ final class DictationViewModel: ObservableObject {
             do {
                 try await recorder.start(
                     fileURL: wavURL,
+                    sessionID: id,
                     onChunk: { [chunkQueue = self.chunkSendQueue,
                                 audioStore = self.chunkAudioStore] chunkId, samples in
                         guard chunkQueue.enqueue(id: chunkId, samples: samples) else { return }
                         FileLogger.shared.debug(.audio, "Stream: chunk produced",
-                                                payload: ["chunkId": chunkId, "sampleCount": samples.count])
+                                                payload: ["chunkId": chunkId, "sampleCount": samples.count],
+                                                session: .init(id: id))
                         let audioURL = audioStore?.write(chunkId: chunkId, samples: samples)
                         Task { @MainActor [weak self] in
                             guard let self, self.activeID == id else { return }
@@ -1671,10 +1689,10 @@ final class DictationViewModel: ObservableObject {
                     telemetry: streamChunkSplitterTelemetry
                 )
                 if await shouldAbortStartingSession(id) {
-                    await recorder.stop(recoverDiskRemainder: false)
+                    await recorder.stop(recoverDiskRemainder: false, sessionID: id)
                     return
                 }
-                FileLogger.shared.info(.audio, "Stream: recorder started")
+                FileLogger.shared.info(.audio, "Stream: recorder started", session: .init(id: id))
                 recordingStartTime = Date()
                 streamConnectionNotice = "Connecting to a streaming server…"
 
@@ -1691,13 +1709,13 @@ final class DictationViewModel: ObservableObject {
                 return
             } catch {
                 if await shouldAbortStartingSession(id) {
-                    await recorder.stop(recoverDiskRemainder: false)
+                    await recorder.stop(recoverDiskRemainder: false, sessionID: id)
                     return
                 }
                 serverSelectionTask?.cancel()
                 serverSelectionTask = nil
                 FileLogger.shared.error(.transcription, "Stream start error",
-                                        payload: ["error": error.localizedDescription])
+                                        payload: ["error": error.localizedDescription], session: .init(id: id))
                 chunkSplitterTelemetryWriter?.recordOutcome("aborted")
                 chunkSendQueue.clearAll()
                 await streamClient?.disconnect()
@@ -1714,7 +1732,7 @@ final class DictationViewModel: ObservableObject {
                     AudioSession.deactivate()
                     let elapsed = Date().timeIntervalSince(deactivateStart) * 1000
                     FileLogger.shared.debug(.audio, "audio deactivate (background)",
-                                            payload: ["elapsed_ms": elapsed])
+                                            payload: ["elapsed_ms": elapsed], session: .init(id: id))
                 }
 
                 let message = error.localizedDescription
@@ -1727,7 +1745,7 @@ final class DictationViewModel: ObservableObject {
         guard canStartUnifiedStreamSession(id) else { return }
         let config = SharedConfig.load()
         guard let client = UnifiedStreamClient(baseURL: baseURL, apiKey: config.apiKey) else {
-            FileLogger.shared.error(.network, "Unified stream URL is invalid")
+            FileLogger.shared.error(.network, "Unified stream URL is invalid", session: .init(id: id))
             phase = .error(
                 "Enter a valid HTTP or HTTPS unified server base URL in Settings → Dictation.")
             return
@@ -1757,7 +1775,7 @@ final class DictationViewModel: ObservableObject {
             FileLogger.shared.error(.network, "Unified stream connection failed", payload: [
                 "jobId": id.uuidString,
                 "error": error.localizedDescription
-            ])
+            ], session: .init(id: id))
             phase = .error(message)
             return
         }
@@ -1778,13 +1796,14 @@ final class DictationViewModel: ObservableObject {
         do {
             try await recorder.start(
                 fileURL: RecordingStore.shared.streamWavURL(for: id),
+                sessionID: id,
                 onChunk: { _, _ in },
                 onContinuousBuffer: { _, samples in
                     audioPipeline.append(samples)
                 })
         } catch {
             if await shouldAbortStartingSession(id) {
-                await recorder.stop(recoverDiskRemainder: false)
+                await recorder.stop(recoverDiskRemainder: false, sessionID: id)
                 return
             }
             guard canContinueSession(id), activeDictationMode == .unifiedStream else { return }
@@ -1792,7 +1811,7 @@ final class DictationViewModel: ObservableObject {
             FileLogger.shared.error(.audio, "Unified stream recorder start failed", payload: [
                 "jobId": id.uuidString,
                 "error": error.localizedDescription
-            ])
+            ], session: .init(id: id))
             unifiedStreamEventTask?.cancel()
             unifiedStreamEventTask = nil
             unifiedStreamAudioPipeline = nil
@@ -1808,11 +1827,11 @@ final class DictationViewModel: ObservableObject {
         }
 
         if await shouldAbortStartingSession(id) {
-            await recorder.stop(recoverDiskRemainder: false)
+            await recorder.stop(recoverDiskRemainder: false, sessionID: id)
             return
         }
         guard canStartUnifiedStreamSession(id) else { return }
-        FileLogger.shared.info(.audio, "Unified stream recorder started")
+        FileLogger.shared.info(.audio, "Unified stream recorder started", session: .init(id: id))
         recordingStartTime = Date()
         phase = .recording
         UIApplication.shared.isIdleTimerDisabled = true
@@ -1867,7 +1886,7 @@ final class DictationViewModel: ObservableObject {
         FileLogger.shared.warn(.network, "Unified stream transport failed; no reconnect will be attempted", payload: [
             "jobId": sessionID.uuidString,
             "error": String(message.prefix(160))
-        ])
+        ], session: .init(id: sessionID))
     }
 
     private func runStreamConnectLoop(
@@ -1903,11 +1922,11 @@ final class DictationViewModel: ObservableObject {
             "server": orderedServers.first ?? "none",
             "candidates": orderedServers,
             "pinnedServerPreflight": selection?.usedPinnedServerPreflight ?? false
-        ])
+        ], session: .init(id: sessionID))
 
         guard !orderedServers.isEmpty else {
             FileLogger.shared.warn(.network, "Stream: no configured servers",
-                                   payload: ["jobId": sessionID.uuidString, "server": "none"])
+                                   payload: ["jobId": sessionID.uuidString, "server": "none"], session: .init(id: sessionID))
             finishStreamConnectWalk(
                 sessionID: sessionID,
                 message: "No streaming servers configured. Stop to save audio or cancel.")
@@ -1928,7 +1947,7 @@ final class DictationViewModel: ObservableObject {
                         "jobId": sessionID.uuidString,
                         "server": server,
                         "round": round
-                    ])
+                    ], session: .init(id: sessionID))
                     continue
                 }
                 guard canAttemptStreamConnection(sessionID: sessionID, recorder: recorder) else { return }
@@ -1941,7 +1960,7 @@ final class DictationViewModel: ObservableObject {
                     "server": server,
                     "attempt": attemptNumber,
                     "round": round
-                ])
+                ], session: .init(id: sessionID))
                 guard let candidate = WhisperStreamClient(
                     baseURL: server,
                     dictationID: sessionID,
@@ -1956,7 +1975,7 @@ final class DictationViewModel: ObservableObject {
                                                       "attempt": attemptNumber,
                                                       "round": round,
                                                       "elapsed_ms": elapsed,
-                                                      "error": "Invalid server URL"])
+                                                      "error": "Invalid server URL"], session: .init(id: sessionID))
                     continue
                 }
                 validCandidateCount += 1
@@ -1970,14 +1989,14 @@ final class DictationViewModel: ObservableObject {
                                                      "outcome": "connected",
                                                      "attempt": attemptNumber,
                                                      "round": round,
-                                                     "elapsed_ms": elapsed])
+                                                     "elapsed_ms": elapsed], session: .init(id: sessionID))
                     guard canAttemptStreamConnection(sessionID: sessionID, recorder: recorder) else {
                         FileLogger.shared.debug(.network, "Stream: connected client discarded as stale",
                                                 payload: ["jobId": sessionID.uuidString,
                                                           "server": server,
                                                           "outcome": "discarded_as_stale",
                                                           "attempt": attemptNumber,
-                                                          "round": round])
+                                                          "round": round], session: .init(id: sessionID))
                         await candidate.disconnect()
                         return
                     }
@@ -2006,7 +2025,7 @@ final class DictationViewModel: ObservableObject {
                                                       "elapsed_ms": elapsed,
                                                       "error": String(error.localizedDescription.prefix(160)),
                                                       "attempt": attemptNumber,
-                                                      "round": round])
+                                                      "round": round], session: .init(id: sessionID))
                     if !Task.isCancelled,
                        isStreamConnectTransportFailure(error) {
                         await WhisperClient.recordStreamConnectionOutcome(
@@ -2053,7 +2072,7 @@ final class DictationViewModel: ObservableObject {
                                               "server": orderedServers.first ?? "none",
                                               "round": round,
                                               "attemptedCount": attemptedCount,
-                                              "nextBackoffSeconds": retryDelay])
+                                              "nextBackoffSeconds": retryDelay], session: .init(id: sessionID))
             try? await Task.sleep(nanoseconds: UInt64(retryDelay * 1_000_000_000))
             if Task.isCancelled { return }
             retryDelay = min(retryDelay * 2.0, 8.0)
@@ -2092,7 +2111,7 @@ final class DictationViewModel: ObservableObject {
                                               "outcome": "discarded_as_stale",
                                               "activeSession": activeID == sessionID,
                                               "recorderCurrent": streamRecorder === recorder,
-                                              "clientAlreadyAttached": streamClient != nil])
+                                              "clientAlreadyAttached": streamClient != nil], session: .init(id: sessionID))
             await client.disconnect()
             return
         }
@@ -2122,7 +2141,7 @@ final class DictationViewModel: ObservableObject {
                                payload: ["jobId": sessionID.uuidString,
                                          "server": serverURL,
                                          "backlogChunks": chunkSendQueue.depth,
-                                         "sinceRecordingStartSec": sinceRecordingStartSec])
+                                         "sinceRecordingStartSec": sinceRecordingStartSec], session: .init(id: sessionID))
     }
 
     /// A nil ID is reserved for backward-compatible no-ID `POST /stop` requests.
@@ -2135,12 +2154,14 @@ final class DictationViewModel: ObservableObject {
             return
         }
         guard !isTerminalResult(phase), phase != .cancelled else {
-            FileLogger.shared.debug(.transcription, "stop ignored for terminal dictation")
+            FileLogger.shared.debug(.transcription, "stop ignored for terminal dictation",
+                                    session: expectedID.map { .init(id: $0) })
             return
         }
         guard let id = activeID else { return }
         guard stopInFlightSessionID != id else {
-            FileLogger.shared.debug(.transcription, "stop ignored while already in flight")
+            FileLogger.shared.debug(.transcription, "stop ignored while already in flight",
+                                    session: .init(id: id))
             return
         }
         guard let mode = activeDictationMode else { return }
@@ -2168,12 +2189,11 @@ final class DictationViewModel: ObservableObject {
         }
         switch mode {
         case .unifiedStream:
-            guard let id = activeID else { return }
             await stopUnifiedStream(id: id)
             return
 
         case .batch:
-            guard let recorder = recorder, let id = activeID else { return }
+            guard let recorder = recorder else { return }
             self.recorder = nil
 
             let recordedDurationSeconds = recordingStartTime.map { Date().timeIntervalSince($0) } ?? 0
@@ -2181,16 +2201,18 @@ final class DictationViewModel: ObservableObject {
             FileLogger.shared.info(.transcription, "dictation stop (user requested)", payload: [
                 "id": id.uuidString,
                 "recordedDurationMs": recordedDurationMs
-            ])
+            ], session: .init(id: id))
 
             var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
-            FileLogger.shared.info(.lifecycle, "WhisperTranscription lease begin", payload: ["id": String(id.uuidString.prefix(8))])
+            FileLogger.shared.info(.lifecycle, "WhisperTranscription lease begin",
+                                   payload: ["id": String(id.uuidString.prefix(8))], session: .init(id: id))
             backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "WhisperTranscription") {
-                FileLogger.shared.warn(.lifecycle, "WhisperTranscription lease expired", payload: ["id": String(id.uuidString.prefix(8))])
+                FileLogger.shared.warn(.lifecycle, "WhisperTranscription lease expired",
+                                       payload: ["id": String(id.uuidString.prefix(8))], session: .init(id: id))
                 self.endStopBackgroundTask(&backgroundTaskID, name: "WhisperTranscription", dictationID: id)
             }
 
-            let audioURL = await recorder.stopRecording()
+            let audioURL = await recorder.stopRecording(sessionID: id)
             guard canContinueSession(id) else {
                 endStopBackgroundTask(&backgroundTaskID, name: "WhisperTranscription", dictationID: id)
                 if SharedConfig.pendingDictationCancel()?.id == id {
@@ -2208,7 +2230,7 @@ final class DictationViewModel: ObservableObject {
                     AudioSession.deactivate()
                     let elapsed = Date().timeIntervalSince(deactivateStart) * 1000
                     FileLogger.shared.debug(.audio, "audio deactivate (background)",
-                                            payload: ["elapsed_ms": elapsed])
+                                            payload: ["elapsed_ms": elapsed], session: .init(id: id))
                 }
                 let message = "Recording was empty. Please try again."
                 phase = .error(message)
@@ -2228,7 +2250,7 @@ final class DictationViewModel: ObservableObject {
                 AudioSession.deactivate()
                 let elapsed = Date().timeIntervalSince(deactivateStart) * 1000
                 FileLogger.shared.debug(.audio, "audio deactivate (background)",
-                                        payload: ["elapsed_ms": elapsed])
+                                        payload: ["elapsed_ms": elapsed], session: .init(id: id))
             }
 
             // Foreground upload (Scenario A) — runs immediately while the app is in
@@ -2272,7 +2294,7 @@ final class DictationViewModel: ObservableObject {
                         "audioBytes": audioBytes,
                         "serverCount": config.servers.count,
                         "server": chosenServer ?? "pending selection"
-                    ])
+                    ], session: .init(id: id))
 
                     let pending = PendingJobRecord(
                         jobId: id,
@@ -2298,7 +2320,7 @@ final class DictationViewModel: ObservableObject {
                         cleanupPreferences: SharedConfig.llmCleanupPreferences(),
                         recordingDurationSeconds: recordedDurationSeconds)
                     FileLogger.shared.debug(.network, "async transcription succeeded",
-                                            payload: ["textLength": text.count])
+                                            payload: ["textLength": text.count], session: .init(id: id))
                     let isCurrentSession = self.canContinueSession(id)
                     let isDetachedReplacement = self.isDetachedReplacementFinalization(id)
                     guard isCurrentSession || isDetachedReplacement else {
@@ -2314,7 +2336,7 @@ final class DictationViewModel: ObservableObject {
                         "id": id.uuidString,
                         "elapsed_ms": uploadElapsed,
                         "textLength": text.count
-                    ])
+                    ], session: .init(id: id))
 
                     if var pending = FailedJobStore.shared.listPending().first(where: { $0.jobId == id }) {
                         pending.state = .ready
@@ -2344,7 +2366,7 @@ final class DictationViewModel: ObservableObject {
                     }
                     if !self.replacementFinalizingSessionIDs.contains(id) {
                         FileLogger.shared.debug(.audio, "audio deleted on success",
-                                                payload: ["jobId": id.uuidString])
+                                                payload: ["jobId": id.uuidString], session: .init(id: id))
                     }
                     if isDetachedReplacement {
                         self.publishFinalizingSessionTerminalSnapshot(
@@ -2383,7 +2405,7 @@ final class DictationViewModel: ObservableObject {
                     guard self.canContinueSession(id) else { self.endStopBackgroundTask(&backgroundTaskID, name: "WhisperTranscription", dictationID: id); return }
                     // User cancelled — do not record as failure.
                     FileLogger.shared.debug(.app, "transcription cancelled",
-                                            payload: ["jobId": id.uuidString])
+                                            payload: ["jobId": id.uuidString], session: .init(id: id))
                     chunkSplitterTelemetryWriter?.recordOutcome("cancelled")
                     phase = .cancelled
                 } catch {
@@ -2402,7 +2424,7 @@ final class DictationViewModel: ObservableObject {
                         "id": id.uuidString,
                         "elapsed_ms": failedElapsed,
                         "error": message
-                    ])
+                    ], session: .init(id: id))
                     if let pending = FailedJobStore.shared.listPending().first(where: { $0.jobId == id }),
                        pending.uploadTerminalKind == "accepted" {
                         phase = .error("The server accepted this transcription; its saved result is still being checked.")
@@ -2414,20 +2436,20 @@ final class DictationViewModel: ObservableObject {
                     }
                     // Audio preserved on disk for Phase 4 retry.
                     FileLogger.shared.debug(.audio, "audio preserved for retry",
-                                            payload: ["jobId": id.uuidString])
+                                            payload: ["jobId": id.uuidString], session: .init(id: id))
                     // Phase 4: preserve failed job for retry if audio exists.
                     FileLogger.shared.debug(.app, "transcription failed, checking audio for recovery", payload: [
                         "jobId": id.uuidString,
                         "audioPath": url.path,
                         "audioExists": FileManager.default.fileExists(atPath: url.path)
-                    ])
+                    ], session: .init(id: id))
                     if FileManager.default.fileExists(atPath: url.path) {
                         if var pending = FailedJobStore.shared.listPending().first(where: { $0.jobId == id }) {
                             pending.state = .failed
                             pending.terminalAt = Date()
                             if !FailedJobStore.shared.updatePending(pending) {
                                 FileLogger.shared.error(.app, "Could not persist failed transcription state",
-                                                        payload: ["jobId": id.uuidString])
+                                                        payload: ["jobId": id.uuidString], session: .init(id: id))
                             }
                         }
                         FailedJobStore.shared.append(FailedJobRecord(
@@ -2440,12 +2462,13 @@ final class DictationViewModel: ObservableObject {
                             lastRetriedAt: nil,
                             server: self.selectedServer))
                         FileLogger.shared.debug(.app, "failed-job record appended",
-                                                payload: ["jobId": id.uuidString, "durationSec": recordedDurationSeconds, "audioPath": url.path])
+                                                payload: ["jobId": id.uuidString, "durationSec": recordedDurationSeconds, "audioPath": url.path],
+                                                session: .init(id: id))
                     } else {
                         FileLogger.shared.debug(.app, "failed-job record SKIPPED — audio file not found", payload: [
                             "jobId": id.uuidString,
                             "audioPath": url.path
-                        ])
+                        ], session: .init(id: id))
                     }
                     chunkSplitterTelemetryWriter?.recordOutcome("upload-failed")
                     phase = .error(message)
@@ -2459,9 +2482,8 @@ final class DictationViewModel: ObservableObject {
             markStopFinalizationReady(id)
 
         case .stream:
-            FileLogger.shared.info(.transcription, "stop mode: stream")
+            FileLogger.shared.info(.transcription, "stop mode: stream", session: .init(id: id))
 
-            guard let id = activeID else { return }
             fullRecordingUploadTelemetryWriter = chunkSplitterTelemetryWriter
             fullRecordingUploadTelemetry = FullRecordingUploadTelemetry(
                 uploadEnabled: SharedConfig.fullRecordingUploadEnabled(),
@@ -2483,13 +2505,13 @@ final class DictationViewModel: ObservableObject {
                 "jobId": id.uuidString,
                 "server": selectedServer ?? "none",
                 "clientAttachedAtStop": clientAttachedAtStop
-            ])
+            ], session: .init(id: id))
 
             let recordedDurationMs = recordingStartTime.map { Date().timeIntervalSince($0) * 1000 } ?? 0
             FileLogger.shared.info(.transcription, "dictation stop (user requested)", payload: [
                 "id": id.uuidString,
                 "recordedDurationMs": recordedDurationMs
-            ])
+            ], session: .init(id: id))
 
             returnToIdleDeadline = makeReturnToIdleDeadline(
                 config: SharedConfig.load(),
@@ -2501,7 +2523,8 @@ final class DictationViewModel: ObservableObject {
 
             var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
             backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "WhisperTranscription") {
-                FileLogger.shared.warn(.lifecycle, "WhisperTranscription lease expired", payload: ["id": String(id.uuidString.prefix(8))])
+                FileLogger.shared.warn(.lifecycle, "WhisperTranscription lease expired",
+                                       payload: ["id": String(id.uuidString.prefix(8))], session: .init(id: id))
                 self.endStopBackgroundTask(&backgroundTaskID, name: "WhisperTranscription", dictationID: id)
             }
             FileLogger.shared.log(
@@ -2509,7 +2532,8 @@ final class DictationViewModel: ObservableObject {
                 .lifecycle,
                 "WhisperTranscription lease begin",
                 payload: ["id": String(id.uuidString.prefix(8)),
-                          "active": backgroundTaskID != .invalid]
+                          "active": backgroundTaskID != .invalid],
+                session: .init(id: id)
             )
             defer {
                 endStopBackgroundTask(
@@ -2535,6 +2559,7 @@ final class DictationViewModel: ObservableObject {
             if let sessionRecorder {
                 recoveryCompleted = await sessionRecorder.stop(
                     recoverDiskRemainder: true,
+                    sessionID: id,
                     beforeRecoveryChunk: {
                         let outcome = await recoveryQueue.waitForRecoveryCapacity(
                             until: stopSafetyDeadline
@@ -2545,7 +2570,7 @@ final class DictationViewModel: ObservableObject {
                                                     "Stream: WAV recovery pacing budget exhausted; retaining recording",
                                                     payload: ["jobId": id.uuidString,
                                                               "queueDepth": recoveryQueue.depth,
-                                                              "budget_seconds": stopBudgetSeconds])
+                                                              "budget_seconds": stopBudgetSeconds], session: .init(id: id))
                         }
                         return false
                     })
@@ -2588,7 +2613,7 @@ final class DictationViewModel: ObservableObject {
                     "server": selectedServer ?? "none",
                     "clientAttachedAtStop": clientAttachedAtStop,
                     "timeout_sec": connectGraceTimeout
-                ])
+                ], session: .init(id: id))
                 while streamClient == nil
                     && streamConnectWalkFinishedSessionID != id
                     && Date() < connectGraceDeadline
@@ -2619,7 +2644,7 @@ final class DictationViewModel: ObservableObject {
                     "lateConnectionAttached": attachedDuringGrace,
                     "outcome": attachedDuringGrace ? "attached" : "grace_exhausted",
                     "elapsed_ms": graceElapsedMs
-                ])
+                ], session: .init(id: id))
                 streamConnectGraceSessionID = nil
             }
 
@@ -2691,7 +2716,7 @@ final class DictationViewModel: ObservableObject {
                     "drained": queueDrained,
                     "outcome": queueDrainOutcome.map { String(describing: $0) } ?? "unknown",
                     "elapsed_ms": drainElapsedMs
-                ])
+                ], session: .init(id: id))
             }
 
             guard activeID == id else { return }
@@ -2728,12 +2753,12 @@ final class DictationViewModel: ObservableObject {
                             FileLogger.shared.warn(.network, "Stream: chunk splitter telemetry abandoned after timeout; continuing to END", payload: [
                                 "jobId": id.uuidString,
                                 "timeout_seconds": 3
-                            ])
+                            ], session: .init(id: id))
                         } catch {
                             FileLogger.shared.warn(.network, "Stream: chunk splitter telemetry send failed; continuing to END", payload: [
                                 "jobId": id.uuidString,
                                 "error": String(error.localizedDescription.prefix(160))
-                            ])
+                            ], session: .init(id: id))
                         }
                         guard canContinueSession(id) else { return }
                     }
@@ -2747,12 +2772,13 @@ final class DictationViewModel: ObservableObject {
                     guard canContinueSession(id) else { return }
                     FileLogger.shared.info(.network, "Stream: END sent, awaiting final from receive task",
                                            payload: ["jobId": id.uuidString,
-                                                      "server": selectedServer ?? "none"])
+                                                      "server": selectedServer ?? "none"],
+                                           session: .init(id: id))
                     markStopFinalizationReady(id)
 
                     FileLogger.shared.info(.transcription, "upload start", payload: [
                         "id": id.uuidString
-                    ])
+                    ], session: .init(id: id))
 
                     let finalMergeTelemetry = streamChunkSplitterTelemetry
                     let finalChunkTexts = chunkFinalTexts
@@ -2808,7 +2834,7 @@ final class DictationViewModel: ObservableObject {
                                       "queueDepthAtStop": queueDepthAtStop,
                                       "queueDrained": queueDrained,
                                       "firstChunkSentMs": streamOffsetMs(from: firstChunkSentAt),
-                                      "firstPartialMs": streamOffsetMs(from: firstPartialReceivedAt)])
+                                      "firstPartialMs": streamOffsetMs(from: firstPartialReceivedAt)], session: .init(id: id))
                         handleStreamTerminalFailure(
                             jobId: id,
                             error: "Nothing was heard. Try again.")
@@ -2818,11 +2844,12 @@ final class DictationViewModel: ObservableObject {
                             "id": id.uuidString,
                             "elapsed_ms": uploadElapsed,
                             "textLength": text.count
-                        ])
+                        ], session: .init(id: id))
 
                         FileLogger.shared.info(.transcription, "Stream final received",
                                                payload: ["preview": String(text.prefix(60)),
-                                                         "length": text.count])
+                                                         "length": text.count],
+                                               session: .init(id: id))
 
                         guard activeID == id else { return }
 
@@ -2853,7 +2880,7 @@ final class DictationViewModel: ObservableObject {
                             "serverAvailable": serverURLAvailable,
                             "sourceURLAvailable": sourceWavURL != nil,
                             "decision": stagingGate
-                        ])
+                        ], session: .init(id: id))
 
                         if !replacementFinalizingSessionIDs.contains(id) {
                             if fullRecordingUploadEnabled,
@@ -2879,14 +2906,15 @@ final class DictationViewModel: ObservableObject {
                                         FileLogger.shared.warn(.network,
                                             "Full recording upload staging failed",
                                             payload: ["jobId": id.uuidString,
-                                                      "errorDomain": (error as NSError).domain])
+                                                      "errorDomain": (error as NSError).domain],
+                                            session: .init(id: id))
                                     }
                                 } else {
                                     RecordingStore.shared.deleteStreamWav(for: id)
                                     fullRecordingUploadTelemetry?.stageOutcome = .sourceUnavailable
                                     FileLogger.shared.warn(.network,
                                         "Full recording upload staging unavailable",
-                                        payload: ["jobId": id.uuidString])
+                                        payload: ["jobId": id.uuidString], session: .init(id: id))
                                 }
                             } else {
                                 fullRecordingUploadTelemetry?.stageOutcome = fullRecordingUploadEnabled
@@ -2894,7 +2922,7 @@ final class DictationViewModel: ObservableObject {
                                     : .uploadDisabled
                                 RecordingStore.shared.deleteStreamWav(for: id)
                                 FileLogger.shared.info(.audio, "stream wav deleted on success",
-                                                       payload: ["jobId": id.uuidString])
+                                                       payload: ["jobId": id.uuidString], session: .init(id: id))
                             }
                         }
                         chunkSplitterTelemetryWriter?.recordOutcome("success")
@@ -2918,7 +2946,7 @@ final class DictationViewModel: ObservableObject {
                         RecordingStore.shared.deleteStreamWav(for: id)
                     }
                     FileLogger.shared.debug(.app, "transcription cancelled, wav deleted",
-                                            payload: ["jobId": id.uuidString])
+                                            payload: ["jobId": id.uuidString], session: .init(id: id))
                     phase = .cancelled
                 } catch {
                     if isDetachedReplacementFinalization(id) {
@@ -2958,7 +2986,7 @@ final class DictationViewModel: ObservableObject {
                     "result": "skipped",
                     "reason": canStream ? "queue_drain_failed" : "no_client",
                     "timestamp_ms": Date().timeIntervalSince1970 * 1000
-                ])
+                ], session: .init(id: id))
                 let message = canStream
                     ? "stream send failed — recording preserved for retry"
                     : "Could not connect to the server in time — recording preserved for retry"
@@ -3023,7 +3051,8 @@ final class DictationViewModel: ObservableObject {
             ]
             stopSummary["connect_grace_elapsed_ms"] = connectGraceElapsedMs.map { $0 as Any } ?? NSNull()
             stopSummary["queue_drain_elapsed_ms"] = queueDrainElapsedMs.map { $0 as Any } ?? NSNull()
-            FileLogger.shared.info(.network, "Stream: stop summary", payload: stopSummary)
+            FileLogger.shared.info(.network, "Stream: stop summary", payload: stopSummary,
+                                   session: .init(id: id))
         }
     }
 
@@ -3043,7 +3072,7 @@ final class DictationViewModel: ObservableObject {
         FileLogger.shared.info(.transcription, "unified stream stop requested", payload: [
             "jobId": id.uuidString,
             "recordedDurationMs": recordedDurationMs
-        ])
+        ], session: .init(id: id))
 
         returnToIdleDeadline = Date().addingTimeInterval(Self.unifiedFinalWaitTimeout + 5)
         phase = .transcribing
@@ -3058,7 +3087,7 @@ final class DictationViewModel: ObservableObject {
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "WhisperTranscription") {
             FileLogger.shared.warn(.lifecycle, "WhisperTranscription lease expired", payload: [
                 "id": String(id.uuidString.prefix(8))
-            ])
+            ], session: .init(id: id))
             self.endStopBackgroundTask(&backgroundTaskID, name: "WhisperTranscription", dictationID: id)
         }
         defer {
@@ -3068,7 +3097,7 @@ final class DictationViewModel: ObservableObject {
                 dictationID: id)
         }
 
-        await sessionRecorder?.stop(recoverDiskRemainder: false)
+        await sessionRecorder?.stop(recoverDiskRemainder: false, sessionID: id)
         guard await canContinueUnifiedSessionAfterAwait(id) else { return }
 
         let stopTailSampleCount = Int(16_000 * Self.unifiedStopTailDuration)
@@ -3165,7 +3194,7 @@ final class DictationViewModel: ObservableObject {
             FileLogger.shared.info(.transcription, "Unified stream aggregate final received", payload: [
                 "jobId": id.uuidString,
                 "textLength": finalText.count
-            ])
+            ], session: .init(id: id))
             phase = .done(finalText)
         } else {
             let degradedText = snapshot.degradedAggregate ?? snapshot.displayText
@@ -3182,7 +3211,7 @@ final class DictationViewModel: ObservableObject {
                     "jobId": id.uuidString,
                     "textLength": degradedText.count,
                     "reason": String(failureReason.prefix(160))
-                ])
+                ], session: .init(id: id))
                 phase = .done(degradedText)
             } else {
                 fallbackNotice = nil
@@ -3191,7 +3220,7 @@ final class DictationViewModel: ObservableObject {
                 FileLogger.shared.error(.transcription, "Unified stream produced no transcript", payload: [
                     "jobId": id.uuidString,
                     "reason": String(failureReason.prefix(160))
-                ])
+                ], session: .init(id: id))
                 phase = .error(message)
             }
         }
@@ -3247,7 +3276,7 @@ final class DictationViewModel: ObservableObject {
             // Skip — a concurrent retry for this job is already in flight.
             return nil
         } catch WhisperError.cancelled {
-            FileLogger.shared.debug(.app, "retry cancelled", payload: ["jobId": jobId.uuidString])
+            FileLogger.shared.debug(.app, "retry cancelled", payload: ["jobId": jobId.uuidString], session: .init(id: jobId))
             phase = .cancelled
             return nil
         } catch {
@@ -3265,7 +3294,7 @@ final class DictationViewModel: ObservableObject {
         FileLogger.shared.info(.app, "retry failed", payload: [
             "jobId": jobId.uuidString,
             "error": errorMessage
-        ])
+        ], session: .init(id: jobId))
         FailedJobStore.shared.updateErrorMessage(jobId: jobId, message: errorMessage)
         if var pending = FailedJobStore.shared.listPending().first(where: { $0.jobId == jobId }) {
             pending.uploadTerminalReason = errorMessage
@@ -3334,7 +3363,7 @@ final class DictationViewModel: ObservableObject {
                         }
                         if !FailedJobStore.shared.updatePending(pending) {
                             FileLogger.shared.error(.app, "Could not persist transcription recovery event",
-                                                    payload: ["jobId": jobId.uuidString])
+                                                    payload: ["jobId": jobId.uuidString], session: .init(id: jobId))
                         }
                     },
                     backgroundSubmitter: activeBackgroundSubmitter,
@@ -3371,7 +3400,7 @@ final class DictationViewModel: ObservableObject {
                         "jobId": jobId.uuidString,
                         "attempts": attemptNumber,
                         "error": error.localizedDescription
-                    ])
+                    ], session: .init(id: jobId))
                     throw error
                 }
 
@@ -3396,7 +3425,7 @@ final class DictationViewModel: ObservableObject {
                     "jobId": jobId.uuidString,
                     "attempt": attemptNumber,
                     "error": error.localizedDescription
-                ])
+                ], session: .init(id: jobId))
                 try await Task.sleep(nanoseconds: UInt64(
                     SharedConfig.Defaults.transcriptionAutoRetryDelaySeconds * 1_000_000_000))
                 attempt += 1
@@ -3458,7 +3487,7 @@ final class DictationViewModel: ObservableObject {
         if retryingJobIds.contains(jobId) {
             retryLock.unlock()
             FileLogger.shared.debug(.app, "retry skipped — already in flight",
-                                    payload: ["jobId": jobId.uuidString])
+                                    payload: ["jobId": jobId.uuidString], session: .init(id: jobId))
             throw RetryAlreadyInFlight()
         }
         retryingJobIds.insert(jobId)
@@ -3478,7 +3507,7 @@ final class DictationViewModel: ObservableObject {
 
         guard let record = FailedJobStore.shared.list().first(where: { $0.jobId == jobId }) else {
             FileLogger.shared.debug(.app, "retry: no record found",
-                                    payload: ["jobId": jobId.uuidString])
+                                    payload: ["jobId": jobId.uuidString], session: .init(id: jobId))
             throw WhisperError.jobFailed("Saved audio no longer available")
         }
 
@@ -3487,7 +3516,7 @@ final class DictationViewModel: ObservableObject {
             FileLogger.shared.debug(.app, "retry: audio file no longer exists", payload: [
                 "jobId": jobId.uuidString,
                 "path": record.audioFilePath
-            ])
+            ], session: .init(id: jobId))
             throw WhisperError.jobFailed("Saved audio no longer available")
         }
 
@@ -3624,7 +3653,7 @@ final class DictationViewModel: ObservableObject {
         FileLogger.shared.debug(.app, "retry: starting transcription",
                                 payload: ["jobId": jobId.uuidString,
                                           "path": record.audioFilePath,
-                                          "attempt": record.retryCount + 1])
+                                          "attempt": record.retryCount + 1], session: .init(id: jobId))
         guard FailedJobStore.shared.upsertPending(pending) else {
             throw WhisperError.jobFailed("Could not save transcription recovery state")
         }
@@ -3633,7 +3662,7 @@ final class DictationViewModel: ObservableObject {
                 "jobId": jobId.uuidString,
                 "server": record.server ?? "none",
                 "preferredServerSource": "failed-job-record"
-            ])
+            ], session: .init(id: jobId))
             let text = try await transcribeWithAutoRetry(
                 audioURL: audioURL, jobId: jobId, config: config,
                 correlationId: jobId, initialServer: record.server,
@@ -3674,7 +3703,7 @@ final class DictationViewModel: ObservableObject {
             RecordingStore.shared.delete(jobId: jobId)
 
             FileLogger.shared.debug(.app, "retry succeeded, cleaning up",
-                                    payload: ["jobId": jobId.uuidString])
+                                    payload: ["jobId": jobId.uuidString], session: .init(id: jobId))
             return text
         } catch WhisperError.cancelled {
             // Cancelled is not a failure — leave the failed-job record untouched.
@@ -3731,7 +3760,7 @@ final class DictationViewModel: ObservableObject {
 
             phase = .done(text)
             FileLogger.shared.debug(.app, "retryAsLiveDictation succeeded",
-                                   payload: ["jobId": jobId.uuidString])
+                                   payload: ["jobId": jobId.uuidString], session: .init(id: jobId))
         } catch is RetryAlreadyInFlight {
             // Skip — a concurrent retry for this job is already in flight.
             return
@@ -3740,7 +3769,7 @@ final class DictationViewModel: ObservableObject {
             let message = error.localizedDescription
             phase = .error(message)
             FileLogger.shared.info(.app, "retryAsLiveDictation failed",
-                                   payload: ["jobId": jobId.uuidString, "error": message])
+                                   payload: ["jobId": jobId.uuidString, "error": message], session: .init(id: jobId))
         }
     }
 
@@ -3856,7 +3885,7 @@ final class DictationViewModel: ObservableObject {
             guard let self else { throw WhisperError.networkError(URLError(.cancelled)) }
             return try await client.receiveMessages(onPartial: { [weak self] partial in
                 FileLogger.shared.debug(.transcription, "livePartial updated",
-                                        payload: ["preview": String(partial.prefix(60)), "length": partial.count])
+                                        payload: ["preview": String(partial.prefix(60)), "length": partial.count], session: .init(id: sessionID))
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     guard self.activeID == sessionID else { return }
@@ -3869,7 +3898,7 @@ final class DictationViewModel: ObservableObject {
                         FileLogger.shared.info(.transcription,
                                                "Stream: first partial received",
                                                payload: ["deltaMs": deltaMs,
-                                                         "textLength": partial.count])
+                                                         "textLength": partial.count], session: .init(id: sessionID))
                     }
                     self.livePartial = partial
                     self.transcriptionDeliveredThisSession = true
@@ -3922,7 +3951,7 @@ final class DictationViewModel: ObservableObject {
                 "jobId": sessionID.uuidString,
                 "reason": reason,
                 "elapsed_ms": elapsedMs
-            ])
+            ], session: .init(id: sessionID))
             return false
         }
 
@@ -3933,7 +3962,7 @@ final class DictationViewModel: ObservableObject {
             "jobId": sessionID.uuidString,
             "reason": reason,
             "elapsed_ms": elapsedMs
-        ])
+        ], session: .init(id: sessionID))
         return true
     }
 
@@ -4047,11 +4076,11 @@ final class DictationViewModel: ObservableObject {
                         } ?? 0
                         FileLogger.shared.info(.network, "Stream: first chunk sent",
                                                payload: ["deltaMs": deltaMs,
-                                                         "chunkId": chunkId])
+                                                         "chunkId": chunkId], session: .init(id: sessionID))
                     }
                     if attempt > 0 {
                         FileLogger.shared.info(.network, "Chunk sent after retries",
-                                                payload: ["chunkId": chunkId, "attempts": attempt])
+                                                payload: ["chunkId": chunkId, "attempts": attempt], session: .init(id: sessionID))
                     }
                 } catch {
                     guard !Task.isCancelled, activeID == sessionID else { return .cancelled }
@@ -4075,7 +4104,7 @@ final class DictationViewModel: ObservableObject {
                             "jobId": sessionID.uuidString,
                             "chunkId": chunkId,
                             "attempt": attempt
-                        ])
+                        ], session: .init(id: sessionID))
                         let reconnected = await reconnectStreamTransport(
                             client: client,
                             sessionID: sessionID,
@@ -4088,7 +4117,7 @@ final class DictationViewModel: ObservableObject {
                     transientAttempt += 1
                     FileLogger.shared.debug(.network, "Chunk send failed, retrying",
                                             payload: ["chunkId": chunkId, "attempt": attempt,
-                                                      "error": error.localizedDescription])
+                                                      "error": error.localizedDescription], session: .init(id: sessionID))
                     let sleepIdx = min(transientAttempt - 1, backoff.count - 1)
                     let sleepSec = backoff[sleepIdx]
                     do {
@@ -4123,7 +4152,7 @@ final class DictationViewModel: ObservableObject {
         FileLogger.shared.warn(.transcription, "Stream terminal error; retrying saved audio", payload: [
             "jobId": jobId.uuidString,
             "error": error
-        ])
+        ], session: .init(id: jobId))
 
         do {
             let text = try await transcribeSavedAudio(
@@ -4139,7 +4168,7 @@ final class DictationViewModel: ObservableObject {
             currentResultUsedSavedAudioFallback = true
             FileLogger.shared.info(.transcription, "Stream transcription recovered from saved audio", payload: [
                 "jobId": jobId.uuidString
-            ])
+            ], session: .init(id: jobId))
             phase = .done(text)
         } catch is RetryAlreadyInFlight {
             return
@@ -4165,7 +4194,7 @@ final class DictationViewModel: ObservableObject {
                 "jobId": jobId.uuidString,
                 "streamError": error,
                 "fallbackError": fallbackError.localizedDescription
-            ])
+            ], session: .init(id: jobId))
             deliverStreamTerminalFailure(error: failure.error, payload: failure.payload)
         }
     }
@@ -4269,7 +4298,8 @@ final class DictationViewModel: ObservableObject {
             UIApplication.shared.endBackgroundTask(id)
             id = .invalid
             FileLogger.shared.info(.lifecycle, "\(name) lease end",
-                                   payload: ["id": dictationID.map { String($0.uuidString.prefix(8)) } ?? "nil"])
+                                   payload: ["id": dictationID.map { String($0.uuidString.prefix(8)) } ?? "nil"],
+                                   session: dictationID.map { .init(id: $0) })
         }
     }
 
@@ -4285,7 +4315,7 @@ final class DictationViewModel: ObservableObject {
         guard !replacementFinalizingSessionIDs.contains(expectedID) else {
             FileLogger.shared.info(.transcription, "cancel ignored during replacement finalization", payload: [
                 "jobId": String(expectedID.uuidString.prefix(8))
-            ])
+            ], session: .init(id: expectedID))
             return
         }
         let id = expectedID
@@ -4316,7 +4346,7 @@ final class DictationViewModel: ObservableObject {
         guard !replacementFinalizingSessionIDs.contains(id) else {
             FileLogger.shared.info(.transcription, "cancel ignored during replacement finalization", payload: [
                 "jobId": String(id.uuidString.prefix(8))
-            ])
+            ], session: .init(id: id))
             return
         }
         guard cancellationInProgressID != id else { return }
@@ -4340,7 +4370,7 @@ final class DictationViewModel: ObservableObject {
             }
         }
 
-        FileLogger.shared.info(.transcription, "cancel: stream teardown")
+        FileLogger.shared.info(.transcription, "cancel: stream teardown", session: .init(id: id))
         chunkSplitterState = nil
         lastChunkSplitterPublishTime = nil
         lastPublishedChunkSplitterState = nil
@@ -4356,10 +4386,12 @@ final class DictationViewModel: ObservableObject {
         // snapshot (Darwin notifications are dropped while it is suspended).
         var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "DictationCancelGrace") {
-            FileLogger.shared.warn(.lifecycle, "DictationCancelGrace lease expired", payload: ["id": String(id.uuidString.prefix(8))])
+            FileLogger.shared.warn(.lifecycle, "DictationCancelGrace lease expired", payload: ["id": String(id.uuidString.prefix(8))],
+                                   session: .init(id: id))
             self.endStopBackgroundTask(&backgroundTaskID, name: "DictationCancelGrace", dictationID: id)
         }
-        FileLogger.shared.info(.lifecycle, "DictationCancelGrace lease begin", payload: ["id": String(id.uuidString.prefix(8))])
+        FileLogger.shared.info(.lifecycle, "DictationCancelGrace lease begin", payload: ["id": String(id.uuidString.prefix(8))],
+                               session: .init(id: id))
         Task {
             try? await Task.sleep(nanoseconds: UInt64(
                 SharedConfig.Defaults.cancelGraceSeconds * 1_000_000_000))
@@ -4373,7 +4405,7 @@ final class DictationViewModel: ObservableObject {
             earlyCancelledSessionID = id
             if phase != .cancelled {
                 chunkSplitterTelemetryWriter?.recordOutcome("aborted")
-                FileLogger.shared.info(.transcription, "cancel: publishing cancelled snapshot to keyboard")
+                FileLogger.shared.info(.transcription, "cancel: publishing cancelled snapshot to keyboard", session: .init(id: id))
                 phase = .cancelled
             }
         }
@@ -4387,7 +4419,7 @@ final class DictationViewModel: ObservableObject {
         streamConnectTask?.cancel()
         streamConnectTask = nil
         chunkSendQueue.clearAll()
-        await sessionRecorder?.stop(recoverDiskRemainder: false)
+        await sessionRecorder?.stop(recoverDiskRemainder: false, sessionID: id)
         guard activeID == id else { return }
         chunkSplitterState = nil
         lastChunkSplitterPublishTime = nil
@@ -4400,7 +4432,7 @@ final class DictationViewModel: ObservableObject {
                     FileLogger.shared.debug(.network, "Unified stream CANCEL was not sent", payload: [
                         "jobId": id.uuidString,
                         "error": String(error.localizedDescription.prefix(120))
-                    ])
+                    ], session: .init(id: id))
                 }
                 guard activeID == id, activeDictationMode == sessionMode else { return }
             }
@@ -4415,7 +4447,7 @@ final class DictationViewModel: ObservableObject {
         streamClient = nil
         streamRecorder = nil
 
-        FileLogger.shared.info(.transcription, "cancel: batch teardown")
+        FileLogger.shared.info(.transcription, "cancel: batch teardown", session: .init(id: id))
         UIApplication.shared.isIdleTimerDisabled = false
         await recorder?.cleanup()
         guard activeID == id else { return }
@@ -4440,10 +4472,10 @@ final class DictationViewModel: ObservableObject {
         chunkSentAt.removeAll()
         clearChunkReviews()
         if case .done = phase {
-            FileLogger.shared.info(.transcription, "cancel: preserving .done from racing task, skipping cancelled publish")
+            FileLogger.shared.info(.transcription, "cancel: preserving .done from racing task, skipping cancelled publish", session: .init(id: id))
             SharedConfig.clearPendingDictationCancel(matching: id)
         } else if case .error = phase {
-            FileLogger.shared.info(.transcription, "cancel: preserving .error from racing task, skipping cancelled publish")
+            FileLogger.shared.info(.transcription, "cancel: preserving .error from racing task, skipping cancelled publish", session: .init(id: id))
             SharedConfig.clearPendingDictationCancel(matching: id)
         } else if phase != .cancelled {
             phase = .cancelled

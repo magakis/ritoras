@@ -1406,7 +1406,7 @@ enum WhisperClient {
         let session = SessionHolder.shared.get()
         FileLogger.shared.debug(.network, "poll job start", payload: [
             "url": url.absoluteString
-        ])
+        ], session: correlationId.map { .init(id: $0) })
 
         let httpT0 = Date()
         let (data, response): (Data, URLResponse)
@@ -1427,7 +1427,7 @@ enum WhisperClient {
         FileLogger.shared.debug(.network, "poll job response", payload: [
             "statusCode": httpResponse.statusCode,
             "elapsed_ms": httpElapsed
-        ])
+        ], session: correlationId.map { .init(id: $0) })
 
         switch httpResponse.statusCode {
         case 200:
@@ -1437,7 +1437,7 @@ enum WhisperClient {
                     "status": decoded.status,
                     "hasText": decoded.text != nil,
                     "revision": decoded.revision ?? -1
-                ])
+                ], session: correlationId.map { .init(id: $0) })
                 return decoded
             } catch {
                 throw WhisperError.decodingError("Failed to decode job status: \(error.localizedDescription)")
@@ -1556,7 +1556,7 @@ enum WhisperClient {
         FileLogger.shared.debug(.network, "transcribeAsync start", payload: [
             "jobId": jobId.uuidString,
             "serverCount": config.servers.count
-        ])
+        ], session: .init(id: jobId))
 
         // 1. Pick a server — use preferredServer if available and valid, otherwise
         //    probe candidates in parallel and rank responses within the round deadline.
@@ -1846,14 +1846,14 @@ enum WhisperClient {
                     "pollCount": pollCount,
                     "textLength": text.count,
                     "revision": pollResult.revision ?? -1
-                ])
+                ], session: .init(id: jobId))
                 return text
 
             case "failed":
                 let reason = pollResult.error ?? "unknown error"
                 FileLogger.shared.debug(.network, "transcribeAsync failed", payload: [
                     "reason": reason
-                ])
+                ], session: .init(id: jobId))
                 throw WhisperError.jobFailed(reason)
 
             case "pending", "transcribing":
@@ -1873,7 +1873,7 @@ enum WhisperClient {
         }
 
         // If we reach here, the task was cancelled.
-        FileLogger.shared.debug(.network, "transcribeAsync cancelled")
+        FileLogger.shared.debug(.network, "transcribeAsync cancelled", session: .init(id: jobId))
         throw WhisperError.cancelled
     }
 

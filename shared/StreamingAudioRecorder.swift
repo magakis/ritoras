@@ -2694,6 +2694,7 @@ actor StreamingAudioRecorder {
     ///   the audio engine cannot start.
     func start(
         fileURL: URL? = nil,
+        sessionID: UUID? = nil,
         onChunk: @escaping ChunkHandler,
         onContinuousBuffer: ContinuousBufferHandler? = nil,
         onChunkSplitterState: ((ChunkSplitterFrameState) -> Void)? = nil,
@@ -2751,7 +2752,8 @@ actor StreamingAudioRecorder {
             channels: 1,
             interleaved: false
         ) else {
-            FileLogger.shared.logDurable(.error, .audio, "CRASH-PROOF: Could not create 16kHz mono float32 audio format")
+            FileLogger.shared.logDurable(.error, .audio, "CRASH-PROOF: Could not create 16kHz mono float32 audio format",
+                                         session: sessionID.map { .init(id: $0) })
             throw StreamingRecorderError.engineStartFailed(
                 NSError(domain: "StreamingAudioRecorder", code: 1,
                         userInfo: [NSLocalizedDescriptionKey: "Could not create 16kHz mono float32 audio format"])
@@ -2893,7 +2895,8 @@ actor StreamingAudioRecorder {
         case .adaptive:
             startedPayload["deltaDb"] = vadGateConfig.adaptiveDeltaDb
         }
-        FileLogger.shared.info(.audio, "Started", payload: startedPayload)
+        FileLogger.shared.info(.audio, "Started", payload: startedPayload,
+                               session: sessionID.map { .init(id: $0) })
         startCompleted = true
     }
 
@@ -3121,6 +3124,7 @@ actor StreamingAudioRecorder {
     @discardableResult
     func stop(
         recoverDiskRemainder: Bool = true,
+        sessionID: UUID? = nil,
         beforeRecoveryChunk: (@Sendable () async -> Bool)? = nil
     ) async -> Bool {
         guard isRecording else { return true }
@@ -3184,14 +3188,16 @@ actor StreamingAudioRecorder {
                                                              "recoveredSamples": 0,
                                                              "chunks": 0,
                                                              "spans": 0,
-                                                             "completed": true])
+                                                             "completed": true],
+                                                   session: sessionID.map { .init(id: $0) })
                         }
                     }
                 }
                 FileLogger.shared.info(.audio, "Chunk splitter: stop trailing-silence decision",
                                        payload: ["case": stopTailMetrics.action.rawValue,
                                                  "trimmedSamples": stopTailMetrics.trimmedSamples,
-                                                 "suppressedSamples": stopTailMetrics.suppressedSamples])
+                                                 "suppressedSamples": stopTailMetrics.suppressedSamples],
+                                       session: sessionID.map { .init(id: $0) })
                 let finalizeTelemetryAfterRecovery = shouldRecoverDisk && !recoverySpans.isEmpty
                 if !finalizeTelemetryAfterRecovery {
                     vad.endTelemetrySession()
@@ -3214,7 +3220,8 @@ actor StreamingAudioRecorder {
                                                  "outFrames": accounting.outputFramesTotal,
                                                  "ratio": ratio,
                                                  "driftFrames": driftFrames,
-                                                 "driftMs": Double(driftFrames) / 16.0])
+                                                 "driftMs": Double(driftFrames) / 16.0],
+                                       session: sessionID.map { .init(id: $0) })
                 accounting.inputFramesTotal = 0
                 accounting.outputFramesTotal = 0
                 accounting.expectedOutputTotal = 0.0
@@ -3252,12 +3259,14 @@ actor StreamingAudioRecorder {
                     let failure = error as NSError
                     FileLogger.shared.error(.audio, "Session WAV remainder recovery failed",
                                             payload: ["domain": failure.domain,
-                                                      "code": failure.code])
+                                                      "code": failure.code],
+                                            session: sessionID.map { .init(id: $0) })
                 }
             } else {
                 recoveryFailed = true
                 recoveryCompleted = false
-                FileLogger.shared.error(.audio, "Session WAV remainder has no chunk handler")
+                FileLogger.shared.error(.audio, "Session WAV remainder has no chunk handler",
+                                        session: sessionID.map { .init(id: $0) })
             }
             recoveryCompleted = recoveryCompleted && recoverySummary.completed
             var recoveryPayload: [String: Any] = [
@@ -3271,7 +3280,7 @@ actor StreamingAudioRecorder {
                 recoveryPayload["chunks"] = recoverySummary.chunkCount
             }
             FileLogger.shared.info(.audio, "Chunk splitter: disk remainder recovery",
-                                   payload: recoveryPayload)
+                                   payload: recoveryPayload, session: sessionID.map { .init(id: $0) })
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 vadQueue.async {
                     vad.endTelemetrySession()
@@ -3296,7 +3305,7 @@ actor StreamingAudioRecorder {
         onChunk = nil
         onChunkSplitterState = nil
 
-        FileLogger.shared.info(.audio, "Stopped")
+        FileLogger.shared.info(.audio, "Stopped", session: sessionID.map { .init(id: $0) })
         return recoveryCompleted
     }
 }

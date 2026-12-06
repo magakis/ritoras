@@ -23,7 +23,7 @@ final class FullRecordingDiagnosticsUploadLease {
         FileLogger.shared.debug(.network, "Full recording upload lease begin", payload: [
             "jobId": sessionID.uuidString,
             "active": lease.taskIdentifier != .invalid && !lease.isEnded
-        ])
+        ], session: .init(id: sessionID))
         return lease
     }
 
@@ -49,7 +49,7 @@ final class FullRecordingDiagnosticsUploadLease {
         guard identifier != .invalid else {
             FileLogger.shared.warn(.network, "Full recording upload background lease unavailable", payload: [
                 "jobId": sessionID.uuidString
-            ])
+            ], session: .init(id: sessionID))
             return
         }
         guard !isEnded else {
@@ -64,7 +64,7 @@ final class FullRecordingDiagnosticsUploadLease {
         didExpire = true
         FileLogger.shared.warn(.network, "Full recording diagnostics upload lease expired mid-upload", payload: [
             "jobId": sessionID.uuidString
-        ])
+        ], session: .init(id: sessionID))
         uploadTask?.cancel()
         end()
     }
@@ -363,7 +363,7 @@ enum FullRecordingDiagnosticsUploader {
             isFailure ? .warn : .info,
             .network,
             "Full recording diagnostics upload",
-            payload: payload)
+            payload: payload, session: .init(id: sessionID))
         return result
     }
 

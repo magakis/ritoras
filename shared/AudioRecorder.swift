@@ -95,7 +95,8 @@ actor AudioRecorder {
         //    Application Support directory so audio survives process death.
         guard let recordingsDir = RecordingStore.shared.directoryURL else {
             // Application Support should NEVER be unavailable. If it is, fail loudly.
-            FileLogger.shared.error(.audio, "Application Support unavailable — cannot record safely")
+            FileLogger.shared.error(.audio, "Application Support unavailable — cannot record safely",
+                                    session: .init(id: jobId))
             throw AudioRecorderError.recorderSetupFailed(
                 NSError(domain: "AudioRecorder", code: 0,
                         userInfo: [NSLocalizedDescriptionKey: "storage unavailable"]))
@@ -106,7 +107,7 @@ actor AudioRecorder {
         FileLogger.shared.debug(.audio, "recording started", payload: [
             "jobId": jobId.uuidString,
             "path": tempURL.path
-        ])
+        ], session: .init(id: jobId))
 
         // 4. Recording settings — AAC, 48 kHz mono, 64 kbps. The Whisper server
         //    re-encodes to 16 kHz mono WAV regardless, so AAC is fine for speech
@@ -180,7 +181,7 @@ actor AudioRecorder {
     ///
     /// - Returns: The file URL of the completed recording, or `nil` if the
     ///   recording was empty or no recording was in progress.
-    func stopRecording() -> URL? {
+    func stopRecording(sessionID: UUID? = nil) -> URL? {
         recorder?.stop()
         recorder = nil
 
@@ -194,12 +195,14 @@ actor AudioRecorder {
               fileSize > 1024 else {
             try? FileManager.default.removeItem(at: url)
             FileLogger.shared.debug(.audio, "recording stop: validation failed — file too short or missing",
-                                    payload: ["path": url.path])
+                                    payload: ["path": url.path],
+                                    session: sessionID.map { .init(id: $0) })
             return nil
         }
 
         FileLogger.shared.debug(.audio, "recording stop: validated",
-                                payload: ["path": url.path])
+                                payload: ["path": url.path],
+                                session: sessionID.map { .init(id: $0) })
         return url
     }
 

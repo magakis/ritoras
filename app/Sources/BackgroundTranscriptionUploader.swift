@@ -175,7 +175,8 @@ final class BackgroundTranscriptionUploader: NSObject, URLSessionDataDelegate, U
             guard FailedJobStore.shared.movePendingToFailed(
                 pending,
                 errorMessage: "Pending transcription expired; retry from the saved recording.") else { continue }
-            FileLogger.shared.warn(.app, "Stale pending transcription moved to recovery")
+            FileLogger.shared.warn(.app, "Stale pending transcription moved to recovery",
+                                   session: .init(id: pending.jobId))
             if let bodyPath = pending.uploadBodyFilePath,
                let uploadDirectory,
                URL(fileURLWithPath: bodyPath).deletingLastPathComponent().standardizedFileURL == uploadDirectory.standardizedFileURL {
@@ -183,7 +184,8 @@ final class BackgroundTranscriptionUploader: NSObject, URLSessionDataDelegate, U
                     try fileManager.removeItem(atPath: bodyPath)
                 } catch {
                     FileLogger.shared.error(.network, "Stale multipart body cleanup failed",
-                                            payload: ["error": error.localizedDescription])
+                                            payload: ["error": error.localizedDescription],
+                                            session: .init(id: pending.jobId))
                 }
             }
         }
@@ -391,10 +393,11 @@ final class BackgroundTranscriptionUploader: NSObject, URLSessionDataDelegate, U
                 ]
                 switch observedStatus.source {
                 case .delegate:
-                    FileLogger.shared.info(.network, "background upload HTTP response observed", payload: payload)
+                    FileLogger.shared.info(.network, "background upload HTTP response observed", payload: payload,
+                                           session: .init(id: id))
                 case .completionFallback:
                     FileLogger.shared.warn(.network, "background upload HTTP response observed via completion fallback",
-                                            payload: payload)
+                                            payload: payload, session: .init(id: id))
                 }
             }
 
@@ -459,7 +462,7 @@ final class BackgroundTranscriptionUploader: NSObject, URLSessionDataDelegate, U
                                    "jobId": dictationID.uuidString,
                                    "source": source.rawValue,
                                    "status": status
-                               ])
+                               ], session: .init(id: dictationID))
         recoveryTask.resume()
         return true
     }
@@ -510,7 +513,7 @@ final class BackgroundTranscriptionUploader: NSObject, URLSessionDataDelegate, U
             == .publishDurableTerminal else {
             FileLogger.shared.error(.network, "background upload terminal persistence failed", payload: [
                 "jobId": id.uuidString
-            ])
+            ], session: .init(id: id))
             if let waiter = waiters[id] {
                 finishWaiter(
                     id,

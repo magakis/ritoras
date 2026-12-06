@@ -248,7 +248,7 @@ enum LocalhostClient {
     /// transport error → `.unreachable`. Date decoding uses the default
     /// strategy, symmetric with the server's plain `JSONEncoder` and the
     /// existing snapshot file path in `SharedConfig`.
-    static func probeState() async -> LocalhostStateProbe {
+    static func probeState(sessionID: UUID? = nil) async -> LocalhostStateProbe {
         let url = URL(string: "http://127.0.0.1:\(SharedConfig.Defaults.localhostServerPort)/state")!
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -271,7 +271,9 @@ enum LocalhostClient {
                 return .unreachable
             }
         } catch {
-            FileLogger.shared.debug(.network, "GET /state transport error", payload: ["error": error.localizedDescription])
+            FileLogger.shared.debug(.network, "GET /state transport error",
+                                    payload: ["error": error.localizedDescription],
+                                    session: sessionID.map { .init(id: $0) })
             return .unreachable
         }
     }
@@ -402,9 +404,9 @@ enum LocalhostClient {
         }
         do {
             let body = try JSONEncoder().encode(SessionCommandRequest(id: sessionID))
-            return await postCommand("/stop", body: body)
+            return await postCommand("/stop", body: body, sessionID: sessionID)
         } catch {
-            FileLogger.shared.error(.network, "POST /stop body encoding failed")
+            FileLogger.shared.error(.network, "POST /stop body encoding failed", session: .init(id: sessionID))
             return false
         }
     }
@@ -415,9 +417,9 @@ enum LocalhostClient {
     static func postCancel(sessionID: UUID) async -> Bool {
         do {
             let body = try JSONEncoder().encode(SessionCommandRequest(id: sessionID))
-            return await postCommand("/cancel", body: body)
+            return await postCommand("/cancel", body: body, sessionID: sessionID)
         } catch {
-            FileLogger.shared.error(.network, "POST /cancel body encoding failed")
+            FileLogger.shared.error(.network, "POST /cancel body encoding failed", session: .init(id: sessionID))
             return false
         }
     }
@@ -425,7 +427,7 @@ enum LocalhostClient {
     /// Sends a POST command to the localhost server and reports whether the
     /// server accepted it. Uses the same low-latency ephemeral session as
     /// `postLogs`.
-    private static func postCommand(_ path: String, body: Data? = nil) async -> Bool {
+    private static func postCommand(_ path: String, body: Data? = nil, sessionID: UUID? = nil) async -> Bool {
         let url = URL(string: "http://127.0.0.1:\(SharedConfig.Defaults.localhostServerPort)")!
             .appendingPathComponent(path)
         var request = URLRequest(url: url)
@@ -439,11 +441,13 @@ enum LocalhostClient {
             guard let httpResponse = response as? HTTPURLResponse else { return false }
             let success = httpResponse.statusCode >= 200 && httpResponse.statusCode < 300
             if !success {
-                FileLogger.shared.warn(.network, "POST\(path) non-2xx", payload: ["status": httpResponse.statusCode])
+                FileLogger.shared.warn(.network, "POST\(path) non-2xx", payload: ["status": httpResponse.statusCode],
+                                       session: sessionID.map { .init(id: $0) })
             }
             return success
         } catch {
-            FileLogger.shared.warn(.network, "POST\(path) transport error", payload: ["error": error.localizedDescription])
+            FileLogger.shared.warn(.network, "POST\(path) transport error", payload: ["error": error.localizedDescription],
+                                   session: sessionID.map { .init(id: $0) })
             return false
         }
     }

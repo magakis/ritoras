@@ -95,6 +95,7 @@ actor WhisperStreamClient {
     /// The WebSocket URL derived from the HTTP base URL.
     private let url: URL
     private let dictationID: String
+    private let sessionID: UUID
     private let aacEnabled: Bool
     private let aacSourceSampleRate: Int
     private let cleanupPreferences: LLMCleanupPreferences
@@ -144,6 +145,7 @@ actor WhisperStreamClient {
         cleanupPreferences: LLMCleanupPreferences
     ) {
         self.dictationID = dictationID.uuidString
+        self.sessionID = dictationID
         self.aacEnabled = aacEnabled
         self.aacSourceSampleRate = aacSourceSampleRate
         self.cleanupPreferences = cleanupPreferences
@@ -195,7 +197,8 @@ actor WhisperStreamClient {
         newTask.resume()
 
         FileLogger.shared.debug(.network, "Stream: connecting",
-                               payload: ["jobId": dictationID, "server": url.absoluteString])
+                               payload: ["jobId": dictationID, "server": url.absoluteString],
+                               session: .init(id: sessionID))
 
         let attemptID = UUID()
         let attempt = Task { [weak self] in
@@ -604,7 +607,7 @@ actor WhisperStreamClient {
                 "result": "failed",
                 "timestamp_ms": timestamp.timeIntervalSince1970 * 1000,
                 "error": "WebSocket is not connected"
-            ])
+            ], session: .init(id: sessionID))
             throw error
         }
         finalizationStarted = true
@@ -624,7 +627,7 @@ actor WhisperStreamClient {
                 "sent": true,
                 "result": "sent",
                 "timestamp_ms": sentAt.timeIntervalSince1970 * 1000
-            ])
+            ], session: .init(id: sessionID))
         } catch {
             FileLogger.shared.debug(.network, "Stream: END send result", payload: [
                 "jobId": dictationID,
@@ -633,7 +636,7 @@ actor WhisperStreamClient {
                 "result": "failed",
                 "timestamp_ms": timestamp.timeIntervalSince1970 * 1000,
                 "error": String(error.localizedDescription.prefix(160))
-            ])
+            ], session: .init(id: sessionID))
             throw mappedSendFailure(
                 error,
                 task: connection.task,
@@ -1005,7 +1008,7 @@ actor WhisperStreamClient {
                                         payload["elapsed_since_end_ms"] = NSNull()
                                     }
                                     FileLogger.shared.info(.network, "Received final",
-                                                           payload: payload)
+                                                           payload: payload, session: .init(id: self.sessionID))
                                     return msg.transcription
 
                                 case "PONG":
@@ -1221,7 +1224,8 @@ actor WhisperStreamClient {
         FileLogger.shared.log(reason == "error" ? .debug : .info,
                               .network,
                               "Stream: receive task exited",
-                              payload: payload)
+                              payload: payload,
+                              session: .init(id: sessionID))
     }
 
     private func isServerErrorFrame(_ error: Error) -> Bool {
@@ -1462,7 +1466,8 @@ actor WhisperStreamClient {
     /// connected; it becomes a no-op.
     func disconnect() async {
         closeConnection(markReceiveFailed: false)
-        FileLogger.shared.info(.network, "Stream: disconnected", payload: ["id": dictationID])
+        FileLogger.shared.info(.network, "Stream: disconnected", payload: ["id": dictationID],
+                               session: .init(id: sessionID))
     }
 
 
