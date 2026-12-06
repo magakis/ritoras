@@ -17,6 +17,7 @@ private let logQueryProgressHandler:
 enum LogStoreError: Error {
     case openFailed(String)
     case executeFailed(String)
+    case sessionsUnavailable
     case cancelled
 }
 
@@ -81,6 +82,8 @@ final class LogStore {
     // MARK: - Cached prepared statements (finalized in deinit)
 
     private var insertStmt: OpaquePointer?
+    private var sessionsAvailable = false
+    private var sessionColumn: String { sessionsAvailable ? "session_id" : "NULL" }
 
     // MARK: - Diagnostics ring buffer
 
@@ -219,14 +222,17 @@ final class LogStore {
         exec("CREATE INDEX IF NOT EXISTS idx_log_level_component_ts ON log(level, component, ts_ns DESC);")
 
         migrateSchema()
+        sessionsAvailable = db.flatMap(readSchemaVersion).map { $0 >= 2 } ?? false
 
         // ── Update hook ──────────────────────────────────────────
         sqlite3_update_hook(db, Self._updateHookCallback, nil)
 
         // ── Prepared statements ──────────────────────────────────
+        let sessionField = sessionsAvailable ? ", session_id" : ""
+        let sessionValue = sessionsAvailable ? ", ?" : ""
         let insertSQL = """
-        INSERT INTO log (ts_ns, level, component, message, payload_json, raw)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO log (ts_ns, level, component, message, payload_json, raw\(sessionField))
+        VALUES (?, ?, ?, ?, ?, ?\(sessionValue))
         """
         sqlite3_prepare_v2(db, insertSQL, -1, &insertStmt, nil)
 
@@ -241,6 +247,19 @@ final class LogStore {
         DROP TRIGGER IF EXISTS log_ai;
         DROP TRIGGER IF EXISTS log_ad;
         DROP TABLE IF EXISTS log_fts;
+        """),
+        (2, """
+        ALTER TABLE log ADD COLUMN session_id TEXT;
+        CREATE INDEX idx_log_session ON log(session_id, id) WHERE session_id IS NOT NULL;
+        CREATE INDEX idx_log_session_time ON log(session_id, ts_ns, id) WHERE session_id IS NOT NULL;
+        CREATE TABLE log_session (
+          id TEXT PRIMARY KEY NOT NULL,
+          kind TEXT NOT NULL,
+          started_ns INTEGER,
+          ended_ns INTEGER,
+          outcome TEXT,
+          latest_activity_ns INTEGER NOT NULL
+        );
         """)
     ]
 
@@ -386,7 +405,8 @@ final class LogStore {
         UnsafePointer<Int8>?,
         UnsafePointer<Int8>?,
         Int64
-    ) -> Void = { _, _, _, _, _ in
+    ) -> Void = { _, _, _, table, _ in
+        guard let table, strcmp(table, "log") == 0 else { return }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .logStoreDidChange, object: nil)
         }
@@ -434,22 +454,44 @@ final class LogStore {
 
     // MARK: - Insert
 
+    struct Entry {
+        let level: LogLevel
+        let component: LogComponent
+        let message: String
+        let payload: [String: Any]?
+        let raw: String
+        let session: LogSessionMetadata?
+        let eventTimestampNs: Int64
+
+        init(_ level: LogLevel, _ component: LogComponent, _ message: String,
+             payload: [String: Any]?, raw: String, session: LogSessionMetadata? = nil,
+             eventTimestamp: Date = Date()) {
+            self.level = level
+            self.component = component
+            self.message = message
+            self.payload = payload
+            self.raw = raw
+            self.session = session
+            self.eventTimestampNs = Int64(exactly: (eventTimestamp.timeIntervalSince1970 * 1e9).rounded(.towardZero))
+                ?? Int64(Date().timeIntervalSince1970 * 1e9)
+        }
+    }
+
     /// Inserts a single log entry wrapped in an explicit BEGIN/COMMIT.
     func insert(_ level: LogLevel, _ component: LogComponent,
-                _ message: String, payload: [String: Any]?, raw: String) {
-        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
-            _insert(level: level, component: component, message: message,
-                    payload: payload, raw: raw)
-        } else {
-            queue.sync {
-                self._insert(level: level, component: component, message: message,
-                             payload: payload, raw: raw)
-            }
-        }
+                 _ message: String, payload: [String: Any]?, raw: String,
+                 session: LogSessionMetadata? = nil, eventTimestamp: Date = Date()) {
+        insertBatch(entries: [.init(level, component, message, payload: payload, raw: raw,
+                                    session: session, eventTimestamp: eventTimestamp)])
     }
 
     /// Inserts a batch of log entries in a single transaction.
     func insertBatch(_ entries: [(LogLevel, LogComponent, String, [String: Any]?, String)]) {
+        insertBatch(entries: entries.map { .init($0.0, $0.1, $0.2, payload: $0.3, raw: $0.4) })
+    }
+
+    func insertBatch(entries: [Entry]) {
+        guard !entries.isEmpty else { return }
         if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
             _insertBatch(entries)
         } else {
@@ -461,34 +503,7 @@ final class LogStore {
 
     // MARK: - Insert (internal)
 
-    private func _insert(level: LogLevel, component: LogComponent,
-                         message: String, payload: [String: Any]?, raw: String) {
-        ensureOpen()
-        guard let db = db, let stmt = insertStmt else { return }
-
-        if sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) != SQLITE_OK {
-            recordDiagnostic("insert begin failed: \(String(cString: sqlite3_errmsg(db)))")
-            return
-        }
-
-        let insertResult = bindAndStepInsert(stmt: stmt, level: level, component: component,
-                                             message: message, payload: payload, raw: raw)
-
-        let commitResult = sqlite3_exec(db, "COMMIT", nil, nil, nil)
-        if commitResult != SQLITE_OK {
-            recordDiagnostic("insert commit failed: \(String(cString: sqlite3_errmsg(db)))")
-        }
-        if insertResult == SQLITE_DONE && commitResult == SQLITE_OK {
-            noteInsertedEntries(1)
-        }
-
-        if !didApplyProtectionToWalShm {
-            applyFileProtection()
-            didApplyProtectionToWalShm = true
-        }
-    }
-
-    private func _insertBatch(_ entries: [(LogLevel, LogComponent, String, [String: Any]?, String)]) {
+    private func _insertBatch(_ entries: [Entry]) {
         ensureOpen()
         guard let db = db, let stmt = insertStmt else { return }
 
@@ -498,17 +513,30 @@ final class LogStore {
         }
 
         var insertedCount = 0
+        var shouldPruneSessions = false
         for entry in entries {
-            let result = bindAndStepInsert(stmt: stmt, level: entry.0, component: entry.1,
-                                           message: entry.2, payload: entry.3, raw: entry.4)
+            let result = bindAndStepInsert(stmt: stmt, entry: entry)
             if result == SQLITE_DONE {
                 insertedCount += 1
+                if sessionsAvailable, let session = entry.session {
+                    do {
+                        try updateSession(session, eventTimestampNs: entry.eventTimestampNs, db: db)
+                        if session.lifecycle != nil { shouldPruneSessions = true }
+                    } catch {
+                        recordDiagnostic("registry update failed: \(error)")
+                    }
+                }
             }
+        }
+        if shouldPruneSessions {
+            do { try pruneSessions(db: db) }
+            catch { recordDiagnostic("registry prune failed: \(error)") }
         }
 
         let commitResult = sqlite3_exec(db, "COMMIT", nil, nil, nil)
         if commitResult != SQLITE_OK {
             recordDiagnostic("batch commit failed: \(String(cString: sqlite3_errmsg(db)))")
+            if sqlite3_get_autocommit(db) == 0 { exec("ROLLBACK", recoverOnCorruption: false) }
         } else {
             noteInsertedEntries(insertedCount)
         }
@@ -530,32 +558,27 @@ final class LogStore {
         queue.async { self._rotateIfNeeded() }
     }
 
-    /// Binds parameters, steps, resets, and clears. Returns SQLITE_OK on
+    /// Binds parameters, steps, resets, and clears. Returns SQLITE_DONE on
     /// success, or the error code on failure.
-    private func bindAndStepInsert(stmt: OpaquePointer?,
-                                   level: LogLevel, component: LogComponent,
-                                   message: String, payload: [String: Any]?,
-                                   raw: String) -> Int32 {
-        guard let stmt = stmt else { return SQLITE_MISUSE }
+    private func bindAndStepInsert(stmt: OpaquePointer, entry: Entry) -> Int32 {
         defer {
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
         }
 
-        let tsNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
-        let levelInt = Int32(Self.intFromLevel(level))
+        let levelInt = Int32(Self.intFromLevel(entry.level))
 
-        sqlite3_bind_int64(stmt, 1, tsNs)
+        sqlite3_bind_int64(stmt, 1, entry.eventTimestampNs)
         sqlite3_bind_int(stmt, 2, levelInt)
 
-        let componentNS = component.rawValue as NSString
-        let messageNS = message as NSString
-        let rawNS = raw as NSString
+        let componentNS = entry.component.rawValue as NSString
+        let messageNS = entry.message as NSString
+        let rawNS = entry.raw as NSString
 
         sqlite3_bind_text(stmt, 3, componentNS.utf8String, -1, SQLITE_TRANSIENT)  // SQLITE_TRANSIENT
         sqlite3_bind_text(stmt, 4, messageNS.utf8String, -1, SQLITE_TRANSIENT)    // SQLITE_TRANSIENT
 
-        if let payload = payload,
+        if let payload = entry.payload,
            JSONSerialization.isValidJSONObject(payload),
            let payloadData = try? JSONSerialization.data(withJSONObject: payload,
                                                           options: [.sortedKeys]),
@@ -567,12 +590,168 @@ final class LogStore {
         }
 
         sqlite3_bind_text(stmt, 6, rawNS.utf8String, -1, SQLITE_TRANSIENT)  // SQLITE_TRANSIENT
+        if sessionsAvailable, let session = entry.session {
+            sqlite3_bind_text(stmt, 7, session.id.uuidString, -1, SQLITE_TRANSIENT)
+        }
 
         let rc = sqlite3_step(stmt)
         if rc != SQLITE_DONE {
             recordDiagnostic("insert step failed: \(rc)")
         }
         return rc
+    }
+
+    // MARK: - Session registry
+
+    struct Session: Identifiable {
+        let id: UUID
+        let kind: LogSessionKind
+        let startedNs: Int64
+        let endedNs: Int64?
+        let outcome: String?
+        let latestActivityNs: Int64
+    }
+
+    private func updateSession(_ session: LogSessionMetadata, eventTimestampNs: Int64,
+                               db: OpaquePointer) throws {
+        let kind: LogSessionKind
+        let started: QueryParam
+        let ended: QueryParam
+        let outcome: QueryParam
+        switch session.lifecycle {
+        case .start(let startKind):
+            kind = startKind
+            started = .int64(eventTimestampNs)
+            ended = .null
+            outcome = .null
+        case .end(let endKind, let endOutcome):
+            kind = endKind
+            started = .null
+            ended = .int64(eventTimestampNs)
+            outcome = endOutcome.map(QueryParam.text) ?? .null
+        case nil:
+            // A retry or late tail can extend retained evidence, not recreate a registry entry.
+            try stepSessionWrite(db, """
+                UPDATE log_session SET latest_activity_ns = MAX(latest_activity_ns, ?) WHERE id = ?
+                """, [.int64(eventTimestampNs), .text(session.id.uuidString)])
+            return
+        }
+
+        try stepSessionWrite(db, """
+            INSERT INTO log_session (id, kind, started_ns, ended_ns, outcome, latest_activity_ns)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                started_ns = COALESCE(log_session.started_ns, excluded.started_ns),
+                ended_ns = COALESCE(log_session.ended_ns, excluded.ended_ns),
+                outcome = CASE WHEN log_session.ended_ns IS NULL
+                               THEN excluded.outcome ELSE log_session.outcome END,
+                latest_activity_ns = MAX(log_session.latest_activity_ns, excluded.latest_activity_ns)
+            WHERE log_session.kind = excluded.kind
+            """, [.text(session.id.uuidString), .text(kind.rawValue), started, ended, outcome,
+                  .int64(eventTimestampNs)])
+    }
+
+    private func pruneSessions(db: OpaquePointer) throws {
+        // A missing end is not proof of liveness. Give open known starts with recent
+        // activity a grace period outside the historical limit.
+        let staleBefore = Int64(Date().timeIntervalSince1970 * 1e9) - 86_400_000_000_000
+        for kind in [LogSessionKind.dictation, .keyboardAppearance] {
+            try stepSessionWrite(db, """
+                DELETE FROM log_session WHERE id IN (
+                    SELECT id FROM log_session WHERE kind = ? AND started_ns IS NOT NULL
+                    ORDER BY started_ns DESC, id DESC LIMIT -1 OFFSET 100
+                ) AND (ended_ns IS NOT NULL OR latest_activity_ns < ?)
+                """, [.text(kind.rawValue), .int64(staleBefore)])
+            try stepSessionWrite(db, """
+                DELETE FROM log_session WHERE id IN (
+                    SELECT id FROM log_session WHERE kind = ? AND started_ns IS NULL
+                    ORDER BY latest_activity_ns DESC, id DESC LIMIT -1 OFFSET 100
+                )
+                """, [.text(kind.rawValue)])
+        }
+    }
+
+    func sessions(kind: LogSessionKind, cancellation: LogQueryHandle? = nil) throws -> [Session] {
+        try withSessionDatabase(cancellation: cancellation) { db in
+            try pruneSessions(db: db)
+            return try withSessionStatement(db, """
+                SELECT id, started_ns, ended_ns, outcome, latest_activity_ns
+                FROM log_session WHERE kind = ? AND started_ns IS NOT NULL
+                ORDER BY started_ns DESC, id DESC
+                """, [.text(kind.rawValue)]) { stmt in
+                let result = withCancellationProgressHandler(db: db, cancellation: cancellation) {
+                    var sessions: [Session] = []
+                    while cancellation?.isCancelled != true {
+                        let code = sqlite3_step(stmt)
+                        if code == SQLITE_DONE { return Result<[Session], Error>.success(sessions) }
+                        guard code == SQLITE_ROW, let id = uuidColumn(stmt, 0) else {
+                            return .failure(exportQueryError("session list", db: db, code: code))
+                        }
+                        let ended = sqlite3_column_type(stmt, 2) == SQLITE_NULL
+                            ? nil : sqlite3_column_int64(stmt, 2)
+                        let outcome = sqlite3_column_text(stmt, 3).map { String(cString: $0) }
+                        sessions.append(Session(id: id, kind: kind, startedNs: sqlite3_column_int64(stmt, 1),
+                                                endedNs: ended, outcome: outcome,
+                                                latestActivityNs: sqlite3_column_int64(stmt, 4)))
+                    }
+                    return .failure(LogStoreError.cancelled)
+                }
+                guard let result, cancellation?.isCancelled != true else { throw LogStoreError.cancelled }
+                return try result.get()
+            }
+        }
+    }
+
+    private func withSessionDatabase<Value>(
+        cancellation: LogQueryHandle?,
+        _ operation: (OpaquePointer) throws -> Value
+    ) throws -> Value {
+        func work() throws -> Value {
+            guard cancellation?.canRunQuery ?? true else { throw LogStoreError.cancelled }
+            self.ensureOpen()
+            guard let db = self.db else {
+                throw LogStoreError.openFailed("SQLite database connection is unavailable")
+            }
+            guard self.sessionsAvailable else { throw LogStoreError.sessionsUnavailable }
+            return try operation(db)
+        }
+        if DispatchQueue.getSpecific(key: Self.queueKey) != nil { return try work() }
+        return try queue.sync(execute: work)
+    }
+
+    private func withSessionStatement<Value>(
+        _ db: OpaquePointer, _ sql: String, _ params: [QueryParam],
+        _ operation: (OpaquePointer) throws -> Value
+    ) throws -> Value {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        let code = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard code == SQLITE_OK, let stmt else {
+            throw exportQueryError("session prepare", db: db, code: code)
+        }
+        for (index, param) in params.enumerated() {
+            let position = Int32(index + 1)
+            let result: Int32
+            switch param {
+            case .int(let value): result = sqlite3_bind_int(stmt, position, value)
+            case .int64(let value): result = sqlite3_bind_int64(stmt, position, value)
+            case .text(let value): result = sqlite3_bind_text(stmt, position, value, -1, SQLITE_TRANSIENT)
+            case .null: result = sqlite3_bind_null(stmt, position)
+            }
+            guard result == SQLITE_OK else { throw exportQueryError("session bind", db: db, code: result) }
+        }
+        return try operation(stmt)
+    }
+
+    private func stepSessionWrite(_ db: OpaquePointer, _ sql: String, _ params: [QueryParam]) throws {
+        try withSessionStatement(db, sql, params) { stmt in
+            let code = sqlite3_step(stmt)
+            guard code == SQLITE_DONE else { throw exportQueryError("registry write", db: db, code: code) }
+        }
+    }
+
+    private func uuidColumn(_ stmt: OpaquePointer, _ column: Int32) -> UUID? {
+        sqlite3_column_text(stmt, column).flatMap { UUID(uuidString: String(cString: $0)) }
     }
 
     // MARK: - Query: Recent
@@ -605,6 +784,18 @@ final class LogStore {
         }
     }
 
+    func recent(sessionID: UUID, limit: Int, beforeId: Int64? = nil,
+                levels: Set<LogLevel>? = nil, components: Set<LogComponent>? = nil,
+                sinceNs: Int64? = nil, untilNs: Int64? = nil, afterId: Int64? = nil,
+                search: String? = nil, ascending: Bool = false,
+                cancellation: LogQueryHandle? = nil) throws -> [LogLine] {
+        try withSessionDatabase(cancellation: cancellation) { _ in
+            _recent(limit: limit, beforeId: beforeId, levels: levels, components: components,
+                    sinceNs: sinceNs, untilNs: untilNs, afterId: afterId, search: search,
+                    ascending: ascending, sessionID: sessionID, cancellation: cancellation)
+        }
+    }
+
     private func _recent(limit: Int, beforeId: Int64? = nil,
                          levels: Set<LogLevel>? = nil,
                          components: Set<LogComponent>? = nil,
@@ -613,16 +804,18 @@ final class LogStore {
                          afterId: Int64? = nil,
                          search: String? = nil,
                          ascending: Bool = false,
+                         sessionID: UUID? = nil,
                          cancellation: LogQueryHandle? = nil) -> [LogLine] {
         ensureOpen()
         guard let db = db else { return [] }
 
         // Build SQL
         var sql = """
-        SELECT id, ts_ns, level, component, message, payload_json, raw
+        SELECT id, ts_ns, level, component, message, payload_json, raw, \(sessionColumn)
         FROM log WHERE 1=1
         """
         var params: [QueryParam] = []
+        appendSessionFilter(sessionID, sql: &sql, params: &params)
 
         if let beforeId = beforeId {
             sql += " AND id < ?"
@@ -707,6 +900,8 @@ final class LogStore {
             case .text(let val):
                 let ns = val as NSString
                 sqlite3_bind_text(stmt, idx, ns.utf8String, -1, SQLITE_TRANSIENT)   // SQLITE_TRANSIENT
+            case .null:
+                sqlite3_bind_null(stmt, idx)
             }
         }
 
@@ -773,7 +968,9 @@ final class LogStore {
             timestamp: timestamp,
             message: message,
             payload: payload,
-            rowId: rowId
+            rowId: rowId,
+            sessionID: uuidColumn(stmt, 7),
+            eventTimestampNs: tsNs
         )
     }
 
@@ -803,7 +1000,7 @@ final class LogStore {
         }
 
         let sql = """
-        SELECT id, ts_ns, level, component, message, payload_json, raw
+        SELECT id, ts_ns, level, component, message, payload_json, raw, \(sessionColumn)
         FROM log
         WHERE ts_ns >= ? AND ts_ns <= ?
         ORDER BY ts_ns ASC, id ASC
@@ -842,6 +1039,94 @@ final class LogStore {
         return try queryResult.get()
     }
 
+    /// Writes exact retained raw rows as NDJSON, ordered by event time then row ID.
+    /// Publishes a new destination only after the snapshot is fully written.
+    @discardableResult
+    func exportSession(sessionID: UUID, to destination: URL,
+                       cancellation: LogQueryHandle? = nil) throws -> Int {
+        try withSessionDatabase(cancellation: cancellation) { db in
+            let temporary = destination.deletingLastPathComponent()
+                .appendingPathComponent(".session-\(UUID().uuidString).tmp")
+            let files = FileManager.default
+            guard files.createFile(atPath: temporary.path, contents: nil,
+                                   attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]) else {
+                throw LogStoreError.executeFailed("Could not create session export file")
+            }
+            defer {
+                if files.fileExists(atPath: temporary.path) {
+                    do { try files.removeItem(at: temporary) }
+                    catch { recordDiagnostic("session export cleanup failed: \(error.localizedDescription)") }
+                }
+            }
+
+            let output = try FileHandle(forWritingTo: temporary)
+            var needsClose = true
+            defer {
+                if needsClose { try? output.close() }
+            }
+            guard exec("BEGIN", recoverOnCorruption: false) else {
+                throw exportQueryError("session snapshot begin", db: db, code: sqlite3_errcode(db))
+            }
+            defer {
+                if sqlite3_get_autocommit(db) == 0 { exec("ROLLBACK", recoverOnCorruption: false) }
+            }
+            let count = try writeSessionPages(db: db, sessionID: sessionID, output: output,
+                                              cancellation: cancellation)
+            needsClose = false
+            try output.close()
+            guard cancellation?.canRunQuery ?? true else { throw LogStoreError.cancelled }
+            guard exec("COMMIT", recoverOnCorruption: false) else {
+                throw exportQueryError("session snapshot commit", db: db, code: sqlite3_errcode(db))
+            }
+            guard cancellation?.canRunQuery ?? true else { throw LogStoreError.cancelled }
+            try files.moveItem(at: temporary, to: destination)
+            return count
+        }
+    }
+
+    private func writeSessionPages(db: OpaquePointer, sessionID: UUID, output: FileHandle,
+                                   cancellation: LogQueryHandle?) throws -> Int {
+        let pageSize = 256
+        var cursor: (timestamp: Int64, id: Int64)?
+        var total = 0
+        repeat {
+            guard cancellation?.canRunQuery ?? true else { throw LogStoreError.cancelled }
+            var sql = "SELECT ts_ns, id, CAST(raw AS BLOB) FROM log WHERE session_id = ?"
+            var params: [QueryParam] = [.text(sessionID.uuidString)]
+            if let cursor {
+                sql += " AND (ts_ns, id) > (?, ?)"
+                params += [.int64(cursor.timestamp), .int64(cursor.id)]
+            }
+            sql += " ORDER BY ts_ns ASC, id ASC LIMIT ?"
+            params.append(.int(Int32(pageSize)))
+            let count = try withSessionStatement(db, sql, params) { stmt in
+                let result = withCancellationProgressHandler(db: db, cancellation: cancellation) {
+                    Result<Int, Error> {
+                        var count = 0
+                        while cancellation?.isCancelled != true {
+                            let code = sqlite3_step(stmt)
+                            if code == SQLITE_DONE { return count }
+                            guard code == SQLITE_ROW else {
+                                throw exportQueryError("session export step", db: db, code: code)
+                            }
+                            let size = Int(sqlite3_column_bytes(stmt, 2))
+                            var line = sqlite3_column_blob(stmt, 2).map { Data(bytes: $0, count: size) } ?? Data()
+                            line.append(0x0A)
+                            try output.write(contentsOf: line)
+                            cursor = (sqlite3_column_int64(stmt, 0), sqlite3_column_int64(stmt, 1))
+                            count += 1
+                        }
+                        throw LogStoreError.cancelled
+                    }
+                }
+                guard let result, cancellation?.isCancelled != true else { throw LogStoreError.cancelled }
+                return try result.get()
+            }
+            total += count
+            if count < pageSize { return total }
+        } while true
+    }
+
     // MARK: - Query: Count
 
     /// Returns the number of matching log entries.
@@ -866,17 +1151,35 @@ final class LogStore {
         }
     }
 
+    func count(sessionID: UUID, levels: Set<LogLevel>? = nil,
+               components: Set<LogComponent>? = nil, sinceNs: Int64? = nil,
+               untilNs: Int64? = nil, search: String? = nil,
+               cancellation: LogQueryHandle? = nil) throws -> Int {
+        try withSessionDatabase(cancellation: cancellation) { _ in
+            _count(levels: levels, components: components, sinceNs: sinceNs, untilNs: untilNs,
+                   search: search, sessionID: sessionID, cancellation: cancellation)
+        }
+    }
+
+    private func appendSessionFilter(_ sessionID: UUID?, sql: inout String, params: inout [QueryParam]) {
+        guard let sessionID else { return }
+        sql += " AND session_id = ?"
+        params.append(.text(sessionID.uuidString))
+    }
+
     private func _count(levels: Set<LogLevel>? = nil,
                         components: Set<LogComponent>? = nil,
                         sinceNs: Int64? = nil,
                         untilNs: Int64? = nil,
-                        search: String? = nil,
+                         search: String? = nil,
+                         sessionID: UUID? = nil,
                         cancellation: LogQueryHandle? = nil) -> Int {
         ensureOpen()
         guard let db = db else { return 0 }
 
         var sql = "SELECT COUNT(*) FROM log WHERE 1=1"
         var params: [QueryParam] = []
+        appendSessionFilter(sessionID, sql: &sql, params: &params)
 
         if let levels = levels, !levels.isEmpty {
             let placeholders = levels.map { _ in "?" }.joined(separator: ",")
@@ -919,6 +1222,8 @@ final class LogStore {
             case .text(let val):
                 let ns = val as NSString
                 sqlite3_bind_text(stmt, idx, ns.utf8String, -1, SQLITE_TRANSIENT)
+            case .null:
+                sqlite3_bind_null(stmt, idx)
             }
         }
 
@@ -1061,6 +1366,22 @@ final class LogStore {
     private func _clear(cancellation: LogQueryHandle?) throws {
         ensureOpen()
         guard let db = db else { return }
+        if sessionsAvailable {
+            guard exec("BEGIN IMMEDIATE", recoverOnCorruption: false) else {
+                throw exportQueryError("clear begin", db: db, code: sqlite3_errcode(db))
+            }
+            defer {
+                if sqlite3_get_autocommit(db) == 0 { exec("ROLLBACK", recoverOnCorruption: false) }
+            }
+            let deleted = withCancellationProgressHandler(db: db, cancellation: cancellation) {
+                exec("DELETE FROM log; DELETE FROM log_session;", recoverOnCorruption: false)
+            }
+            guard cancellation?.isCancelled != true else { throw LogStoreError.cancelled }
+            guard deleted == true, exec("COMMIT", recoverOnCorruption: false) else {
+                throw exportQueryError("clear", db: db, code: sqlite3_errcode(db))
+            }
+            return
+        }
         guard withCancellationProgressHandler(
             db: db,
             cancellation: cancellation,
@@ -1196,6 +1517,8 @@ final class LogStore {
             case .text(let val):
                 let ns = val as NSString
                 sqlite3_bind_text(stmt, idx, ns.utf8String, -1, SQLITE_TRANSIENT)
+            case .null:
+                sqlite3_bind_null(stmt, idx)
             }
         }
 
@@ -1275,6 +1598,7 @@ final class LogStore {
 // MARK: - Query parameter enum (internal)
 
 private enum QueryParam {
+    case null
     case int(Int32)
     case int64(Int64)
     case text(String)

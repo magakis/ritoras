@@ -553,8 +553,7 @@ class KeyboardViewController: UIInputViewController {
         super.viewDidLoad()
         // Wire FileLogger broadcast to ship logs to container app via localhost.
         // Set before any log calls so we capture everything from the start.
-        FileLogger.broadcast = { level, component, message, payload in
-            let entry = LogShipmentEntry(level: level, component: component, message: message, payload: payload)
+        FileLogger.broadcast = { entry in
             KeyboardLogShipper.shared.append(entry)
         }
         KeyboardLogShipper.shared.start()

@@ -61,7 +61,7 @@ final class FileLogger {
     /// to ship logs to the container app's DebugLogView via LocalhostServer.
     /// MUST remain nil in the container app to prevent infinite loops
     /// (server-received logs are written via this same FileLogger).
-    public static var broadcast: ((LogLevel, LogComponent, String, [String: Any]?) -> Void)?
+    public static var broadcast: ((LogShipmentEntry) -> Void)?
 
     /// TEST-ONLY: do not use in production. When set, forces `isKeyboardExtension`
     /// to return true so that tests can exercise the flat-file write path regardless
@@ -134,7 +134,7 @@ final class FileLogger {
     // ── Serial queue & formatter ────────────────────────────────────
 
     private let queue = DispatchQueue(label: "ritoras.filelogger", qos: .utility)
-    private typealias StoreEntry = (LogLevel, LogComponent, String, [String: Any]?, String)
+    private typealias StoreEntry = LogStore.Entry
     private static let pendingLogLimit = 200
     // Both are confined to queue, which also serializes flushes with durable writes.
     private var pendingLogs: [StoreEntry] = []
@@ -149,8 +149,10 @@ final class FileLogger {
     // ── Public API ──────────────────────────────────────────────────
 
     func log(_ level: LogLevel, _ component: LogComponent,
-             _ message: String, payload: [String: Any]? = nil) {
-        writeLog(level, component, message, payload: payload, durable: false)
+              _ message: String, payload: [String: Any]? = nil,
+              session: LogSessionMetadata? = nil, eventTimestamp: Date = Date()) {
+         writeLog(level, component, message, payload: payload, durable: false,
+                  session: session, eventTimestamp: eventTimestamp)
     }
 
     /// Runs the container app's LogStore insert transaction synchronously;
@@ -158,19 +160,23 @@ final class FileLogger {
     /// crash-critical checkpoints that must survive process death.
     /// The keyboard extension retains its existing flat-file routing.
     func logDurable(_ level: LogLevel, _ component: LogComponent,
-                    _ message: String, payload: [String: Any]? = nil) {
-        writeLog(level, component, message, payload: payload, durable: true)
+                     _ message: String, payload: [String: Any]? = nil,
+                     session: LogSessionMetadata? = nil, eventTimestamp: Date = Date()) {
+         writeLog(level, component, message, payload: payload, durable: true,
+                  session: session, eventTimestamp: eventTimestamp)
     }
 
     private func writeLog(_ level: LogLevel, _ component: LogComponent,
-                          _ message: String, payload: [String: Any]?, durable: Bool) {
+                           _ message: String, payload: [String: Any]?, durable: Bool,
+                           session: LogSessionMetadata?, eventTimestamp: Date) {
         if level == .debug, !verboseLoggingEnabled {
             if Self.isKeyboardExtension {
-                Self.broadcast?(level, component, message, payload)
+                Self.broadcast?(.init(level: level, component: component, message: message,
+                                      payload: payload, session: session, eventTimestamp: eventTimestamp))
             }
             return
         }
-        let ts = dateFormatter.string(from: Date())
+        let ts = dateFormatter.string(from: eventTimestamp)
 
         var dict: [String: Any] = [
             "ts": ts,
@@ -178,6 +184,9 @@ final class FileLogger {
             "cat": component.rawValue,
             "msg": message
         ]
+        if Self.isKeyboardExtension, let session {
+            dict["session"] = session.fields
+        }
 
         if let payload = payload {
             if JSONSerialization.isValidJSONObject(payload) {
@@ -205,9 +214,11 @@ final class FileLogger {
             withLogQueue {
                 if durable || level == .error {
                     flushPendingLogsOnQueue()
-                    LogStore.shared.insert(level, component, message, payload: payload, raw: jsonString)
+                    LogStore.shared.insert(level, component, message, payload: payload, raw: jsonString,
+                                           session: session, eventTimestamp: eventTimestamp)
                 } else {
-                    bufferLogOnQueue((level, component, message, payload, jsonString))
+                    bufferLogOnQueue(.init(level, component, message, payload: payload, raw: jsonString,
+                                           session: session, eventTimestamp: eventTimestamp))
                 }
             }
         } else {
@@ -240,7 +251,8 @@ final class FileLogger {
         }
 
         // Broadcast hook (used by keyboard to ship logs to container app via localhost).
-        Self.broadcast?(level, component, message, payload)
+        Self.broadcast?(.init(level: level, component: component, message: message,
+                              payload: payload, session: session, eventTimestamp: eventTimestamp))
     }
 
     private func withLogQueue(_ work: () -> Void) {
@@ -271,7 +283,7 @@ final class FileLogger {
         guard !pendingLogs.isEmpty else { return }
         let batch = pendingLogs
         pendingLogs.removeAll()
-        LogStore.shared.insertBatch(batch)
+        LogStore.shared.insertBatch(entries: batch)
     }
 
     /// Commits the container app's buffered log entries before returning.
@@ -284,21 +296,45 @@ final class FileLogger {
     /// Used by LocalhostServer.handlePostLogs to avoid per-entry transaction overhead.
     /// Only writes in the container app (keyboard uses flat-file writes).
     func logBatch(_ entries: [(LogLevel, LogComponent, String, [String: Any]?)]) {
+        logBatch(entries: entries.map { .init($0.0, $0.1, $0.2, payload: $0.3) })
+    }
+
+    struct BatchEntry {
+        let level: LogLevel
+        let component: LogComponent
+        let message: String
+        let payload: [String: Any]?
+        let session: LogSessionMetadata?
+        let eventTimestamp: Date
+
+        init(_ level: LogLevel, _ component: LogComponent, _ message: String,
+             payload: [String: Any]? = nil, session: LogSessionMetadata? = nil,
+             eventTimestamp: Date = Date()) {
+            self.level = level
+            self.component = component
+            self.message = message
+            self.payload = payload
+            self.session = session
+            self.eventTimestamp = eventTimestamp
+        }
+    }
+
+    func logBatch(entries: [BatchEntry]) {
         guard !Self.isKeyboardExtension else { return }
 
         var batch: [StoreEntry] = []
 
-        for (level, component, message, payload) in entries {
-            if level == .debug, !verboseLoggingEnabled { continue }
+        for entry in entries {
+            if entry.level == .debug, !verboseLoggingEnabled { continue }
 
-            let ts = dateFormatter.string(from: Date())
+            let ts = dateFormatter.string(from: entry.eventTimestamp)
             var dict: [String: Any] = [
                 "ts": ts,
-                "level": level.rawValue,
-                "cat": component.rawValue,
-                "msg": message
+                "level": entry.level.rawValue,
+                "cat": entry.component.rawValue,
+                "msg": entry.message
             ]
-            if let payload = payload {
+            if let payload = entry.payload {
                 if JSONSerialization.isValidJSONObject(payload) {
                     dict["payload"] = payload
                 }
@@ -306,11 +342,12 @@ final class FileLogger {
             guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
                   let jsonString = String(data: data, encoding: .utf8) else { continue }
 
-            batch.append((level, component, message, payload, jsonString))
+            batch.append(.init(entry.level, entry.component, entry.message, payload: entry.payload,
+                               raw: jsonString, session: entry.session, eventTimestamp: entry.eventTimestamp))
         }
 
         if !batch.isEmpty {
-            LogStore.shared.insertBatch(batch)
+            LogStore.shared.insertBatch(entries: batch)
         }
     }
 
@@ -393,10 +430,11 @@ final class FileLogger {
 
             let message = obj["msg"] as? String
             let payload = obj["payload"] as? [String: Any]
+            let session = (obj["session"] as? [String: String]).flatMap { LogSessionMetadata(fields: $0) }
 
             return LogLine(id: id, raw: raw, level: level, component: component,
                            timestamp: timestamp, message: message, payload: payload,
-                           rowId: nil)
+                           rowId: nil, sessionID: session?.id)
         }
 
         // Fallback: plain-text substring extraction (legacy format and init lines).
@@ -571,6 +609,58 @@ final class FileLogger {
 
 // MARK: - LogLine
 
+enum LogSessionKind: String {
+    case dictation, keyboardAppearance
+}
+
+struct LogSessionMetadata {
+    enum Lifecycle {
+        case start(LogSessionKind)
+        case end(LogSessionKind, outcome: String?)
+    }
+
+    let id: UUID
+    let lifecycle: Lifecycle?
+
+    init(id: UUID, lifecycle: Lifecycle? = nil) {
+        self.id = id
+        self.lifecycle = lifecycle
+    }
+
+    // Shared representation for the keyboard flat file and /logs wire format.
+    var fields: [String: String] {
+        var fields = ["id": id.uuidString]
+        switch lifecycle {
+        case .none:
+            break
+        case .start(let kind):
+            fields["lifecycle"] = "start"
+            fields["kind"] = kind.rawValue
+        case .end(let kind, let outcome):
+            fields["lifecycle"] = "end"
+            fields["kind"] = kind.rawValue
+            fields["outcome"] = outcome
+        }
+        return fields
+    }
+
+    init?(fields: [String: String]) {
+        guard let id = fields["id"].flatMap({ UUID(uuidString: $0) }) else { return nil }
+        let kind = fields["kind"].flatMap { LogSessionKind(rawValue: $0) }
+        let outcome = fields["outcome"]
+        switch (fields["lifecycle"], kind, outcome) {
+        case (nil, nil, nil) where fields["kind"] == nil:
+            self.init(id: id)
+        case ("start", .some(let kind), nil):
+            self.init(id: id, lifecycle: .start(kind))
+        case ("end", .some(let kind), _):
+            self.init(id: id, lifecycle: .end(kind, outcome: outcome))
+        default:
+            return nil
+        }
+    }
+}
+
 struct LogLine: Identifiable, Hashable {
     let id: Int
     let raw: String
@@ -581,6 +671,23 @@ struct LogLine: Identifiable, Hashable {
     let payload: [String: Any]?
     /// SQLite row ID, populated by LogStore queries. FileLogger sets this to nil.
     let rowId: Int64?
+    let sessionID: UUID?
+    let eventTimestampNs: Int64?
+
+    init(id: Int, raw: String, level: LogLevel?, component: LogComponent?,
+         timestamp: Date?, message: String?, payload: [String: Any]?, rowId: Int64?,
+         sessionID: UUID? = nil, eventTimestampNs: Int64? = nil) {
+        self.id = id
+        self.raw = raw
+        self.level = level
+        self.component = component
+        self.timestamp = timestamp
+        self.message = message
+        self.payload = payload
+        self.rowId = rowId
+        self.sessionID = sessionID
+        self.eventTimestampNs = eventTimestampNs
+    }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
@@ -595,8 +702,23 @@ struct LogLine: Identifiable, Hashable {
 // MARK: - Convenience extensions
 
 extension FileLogger {
-    func debug(_ c: LogComponent, _ m: String, payload: [String: Any]? = nil) { log(.debug, c, m, payload: payload) }
-    func info (_ c: LogComponent, _ m: String, payload: [String: Any]? = nil) { log(.info,  c, m, payload: payload) }
-    func warn (_ c: LogComponent, _ m: String, payload: [String: Any]? = nil) { log(.warn,  c, m, payload: payload) }
-    func error(_ c: LogComponent, _ m: String, payload: [String: Any]? = nil) { log(.error, c, m, payload: payload) }
+    func debug(_ c: LogComponent, _ m: String, payload: [String: Any]? = nil,
+               session: LogSessionMetadata? = nil, eventTimestamp: Date = Date()) {
+        log(.debug, c, m, payload: payload, session: session, eventTimestamp: eventTimestamp)
+    }
+
+    func info(_ c: LogComponent, _ m: String, payload: [String: Any]? = nil,
+              session: LogSessionMetadata? = nil, eventTimestamp: Date = Date()) {
+        log(.info, c, m, payload: payload, session: session, eventTimestamp: eventTimestamp)
+    }
+
+    func warn(_ c: LogComponent, _ m: String, payload: [String: Any]? = nil,
+              session: LogSessionMetadata? = nil, eventTimestamp: Date = Date()) {
+        log(.warn, c, m, payload: payload, session: session, eventTimestamp: eventTimestamp)
+    }
+
+    func error(_ c: LogComponent, _ m: String, payload: [String: Any]? = nil,
+               session: LogSessionMetadata? = nil, eventTimestamp: Date = Date()) {
+        log(.error, c, m, payload: payload, session: session, eventTimestamp: eventTimestamp)
+    }
 }

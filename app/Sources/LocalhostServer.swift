@@ -623,8 +623,8 @@ final class LocalhostServer {
 
     /// Handles `POST /logs`: decodes a JSON array of `LogShipmentEntry` values
     /// and writes each to the container app's `FileLogger` with the original
-    /// level, component, and message.
-    /// Queues persistence off the connection queue and returns 200 with
+    /// level, component, message, timestamp, and optional session.
+    /// Queues writes off the connection queue and acknowledges receipt with
     /// `{"received": <count>}`; returns 400 on decode failure.
     private func handlePostLogs(bodyData: Data) -> Data {
         let decoder = JSONDecoder()
@@ -632,16 +632,16 @@ final class LocalhostServer {
         do {
             let wrapper = try decoder.decode([String: [LogShipmentEntry]].self, from: bodyData)
             let entries = wrapper["entries"] ?? []
-            var batch: [(LogLevel, LogComponent, String, [String: Any]?)] = []
-            for entry in entries {
+            let batch = entries.map { entry in
                 let level = LogLevel(rawValue: entry.level) ?? .info
                 let component = LogComponent(rawValue: entry.component) ?? .keyboard
                 let payload = entry.payload as [String: Any]?
-                batch.append((level, component, entry.message, payload))
+                return FileLogger.BatchEntry(level, component, entry.message, payload: payload,
+                                             session: entry.sessionMetadata, eventTimestamp: entry.eventTimestamp)
             }
             if !batch.isEmpty {
                 DispatchQueue.global(qos: .utility).async {
-                    FileLogger.shared.logBatch(batch)
+                    FileLogger.shared.logBatch(entries: batch)
                 }
             }
             return Self.makeJSONResponse(status: 200, body: ["received": entries.count])
