@@ -446,9 +446,9 @@ or, when the app-group container is unavailable:
 Key properties:
 
 - **WAL mode** — concurrent readers do not block writers.
-- **FTS5 full-text search** — the `message` column is indexed with the porter
-  stemmer + unicode61 tokenizer. All queries are sanitized to prevent FTS5
-  operator injection (each token is double-quote wrapped).
+- **Plain-text search** — each whitespace-separated term must appear as a
+  literal substring somewhere in the stored JSON line, including the message
+  and payload. ASCII matching is case-insensitive.
 - **100,000-row retention** — `rotateIfNeeded()` prunes the oldest rows when
   the table exceeds 100,000 entries. A passive WAL checkpoint runs after
   pruning.

@@ -29,7 +29,7 @@ extension Notification.Name {
 
 // MARK: - LogStore
 
-/// SQLite-backed log storage with WAL mode, FTS5 full-text search, and a
+/// SQLite-backed log storage with WAL mode, plain-text search, and a
 /// serial-queue deadlock-guard pattern mirroring FileLogger.
 ///
 /// This class is compiled into both the container app and the keyboard extension
@@ -216,23 +216,7 @@ final class LogStore {
         exec("CREATE INDEX IF NOT EXISTS idx_log_ts ON log(ts_ns DESC);")
         exec("CREATE INDEX IF NOT EXISTS idx_log_level_component_ts ON log(level, component, ts_ns DESC);")
 
-        let createFts = """
-        CREATE VIRTUAL TABLE IF NOT EXISTS log_fts USING fts5(
-          message, content='log', content_rowid='id', tokenize='porter unicode61'
-        );
-        """
-        guard exec(createFts) else { return }
-
-        exec("""
-        CREATE TRIGGER IF NOT EXISTS log_ai AFTER INSERT ON log BEGIN
-          INSERT INTO log_fts(rowid, message) VALUES (new.id, new.message);
-        END;
-        """)
-        exec("""
-        CREATE TRIGGER IF NOT EXISTS log_ad AFTER DELETE ON log BEGIN
-          INSERT INTO log_fts(log_fts, rowid, message) VALUES('delete', old.id, old.message);
-        END;
-        """)
+        migrateSchema()
 
         // ── Update hook ──────────────────────────────────────────
         sqlite3_update_hook(db, Self._updateHookCallback, nil)
@@ -248,11 +232,57 @@ final class LogStore {
         applyFileProtection()
     }
 
+    // MARK: - Schema migrations
+
+    private static let schemaMigrations: [(version: Int32, sql: String)] = [
+        (1, """
+        DROP TRIGGER IF EXISTS log_ai;
+        DROP TRIGGER IF EXISTS log_ad;
+        DROP TABLE IF EXISTS log_fts;
+        """)
+    ]
+
+    private func migrateSchema() {
+        guard let db = db, let latestVersion = Self.schemaMigrations.last?.version,
+              let version = readSchemaVersion(db), version < latestVersion else { return }
+
+        // Don't rebuild the database on migration errors: keep the prior schema usable.
+        guard exec("BEGIN IMMEDIATE", recoverOnCorruption: false) else { return }
+        var committed = false
+        defer {
+            if !committed, sqlite3_get_autocommit(db) == 0 {
+                exec("ROLLBACK", recoverOnCorruption: false)
+            }
+        }
+
+        // Re-read under the write lock in case another connection migrated first.
+        guard let lockedVersion = readSchemaVersion(db) else { return }
+        for migration in Self.schemaMigrations where migration.version > lockedVersion {
+            guard exec(migration.sql, recoverOnCorruption: false),
+                  exec("PRAGMA user_version = \(migration.version);", recoverOnCorruption: false) else {
+                recordDiagnostic("schema migration to version \(migration.version) failed")
+                return
+            }
+        }
+        committed = exec("COMMIT", recoverOnCorruption: false)
+    }
+
+    private func readSchemaVersion(_ db: OpaquePointer) -> Int32? {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_ROW else {
+            recordDiagnostic("schema version read failed: \(String(cString: sqlite3_errmsg(db)))")
+            return nil
+        }
+        return sqlite3_column_int(stmt, 0)
+    }
+
     // MARK: - SQL helper
 
     /// Executes a one-shot SQL statement. Returns true on success.
     @discardableResult
-    private func exec(_ sql: String) -> Bool {
+    private func exec(_ sql: String, recoverOnCorruption: Bool = true) -> Bool {
         guard let db = db else { return false }
         var errMsg: UnsafeMutablePointer<Int8>?
         let rc = sqlite3_exec(db, sql, nil, nil, &errMsg)
@@ -262,14 +292,14 @@ final class LogStore {
             if let errMsg = errMsg { sqlite3_free(errMsg) }
 
             // Reactive corruption recovery — single retry, no loop
-            if !didAttemptRecovery {
+            if recoverOnCorruption, !didAttemptRecovery {
                 let lower = msg.lowercased()
                 if lower.contains("malformed") || lower.contains("database disk image") {
                     nukeAndRebuild()
                     didAttemptRecovery = true
 
                     self.db = nil            // force ensureOpen() to do full re-init
-                    ensureOpen()             // rebuilds schema + triggers + FTS + prepared statements + pragmas + file protection
+                    ensureOpen()             // restores schema, statements, pragmas and file protection
                     guard let db = self.db else { return false }
 
                     // Single retry of the original SQL
@@ -381,23 +411,23 @@ final class LogStore {
         }
     }
 
-    // MARK: - FTS5 query sanitization
+    // MARK: - Plain-text search
 
-    /// Converts each whitespace-separated token into a prefix query for FTS5.
-    /// Strips FTS5 syntax characters and lowercases to prevent operator injection.
-    /// Example: "Whis client" → "whis* client*" (both must match as prefixes).
-    private func sanitizeFTS5(_ query: String) -> String {
-        query.split(separator: " ").map { token in
-            let clean = token.lowercased()
-                .replacingOccurrences(of: "\"", with: "")
-                .replacingOccurrences(of: "*", with: "")
-                .replacingOccurrences(of: "(", with: "")
-                .replacingOccurrences(of: ")", with: "")
-                .replacingOccurrences(of: ":", with: "")
-                .replacingOccurrences(of: "-", with: "")
-            guard !clean.isEmpty else { return "" }
-            return "\(clean)*"
-        }.filter { !$0.isEmpty }.joined(separator: " ")
+    private func appendSearchFilters(_ search: String?, sql: inout String, params: inout [QueryParam]) {
+        guard let search = search else { return }
+        // Bindings use nul-terminated text; a literal NUL cannot occur in stored JSON.
+        guard !search.utf8.contains(0) else {
+            sql += " AND 0"
+            return
+        }
+        for token in search.split(whereSeparator: { $0.isWhitespace }) {
+            let escaped = token
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_")
+            sql += " AND raw LIKE ? ESCAPE '\\'"
+            params.append(.text("%\(escaped)%"))
+        }
     }
 
     // MARK: - Insert
@@ -622,11 +652,7 @@ final class LogStore {
             sql += " AND ts_ns <= ?"
             params.append(.int64(untilNs))
         }
-        if let search = search, !search.isEmpty {
-            let sanitized = sanitizeFTS5(search)
-            sql += " AND id IN (SELECT rowid FROM log_fts WHERE message MATCH ?)"
-            params.append(.text(sanitized))
-        }
+        appendSearchFilters(search, sql: &sql, params: &params)
 
         sql += ascending ? " ORDER BY id ASC LIMIT ?" : " ORDER BY id DESC LIMIT ?"
         params.append(.int(Int32(limit)))
@@ -872,11 +898,7 @@ final class LogStore {
             sql += " AND ts_ns <= ?"
             params.append(.int64(untilNs))
         }
-        if let search = search, !search.isEmpty {
-            let sanitized = sanitizeFTS5(search)
-            sql += " AND id IN (SELECT rowid FROM log_fts WHERE message MATCH ?)"
-            params.append(.text(sanitized))
-        }
+        appendSearchFilters(search, sql: &sql, params: &params)
 
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else {
@@ -1013,7 +1035,7 @@ final class LogStore {
 
     // MARK: - Clear
 
-    /// Deletes all rows from the log table and rebuilds the FTS5 index.
+    /// Deletes all rows from the log table.
     func clear() throws {
         try performClear(cancellation: nil)
     }
@@ -1045,21 +1067,12 @@ final class LogStore {
             if cancellation?.isCancelled == true { throw LogStoreError.cancelled }
             throw LogStoreError.executeFailed(String(cString: sqlite3_errmsg(db)))
         }
-        guard cancellation?.canRunQuery ?? true else { throw LogStoreError.cancelled }
-        guard withCancellationProgressHandler(
-            db: db,
-            cancellation: cancellation,
-            operation: { exec("INSERT INTO log_fts(log_fts) VALUES('rebuild');") }
-        ) == true else {
-            if cancellation?.isCancelled == true { throw LogStoreError.cancelled }
-            throw LogStoreError.executeFailed(String(cString: sqlite3_errmsg(db)))
-        }
     }
 
     // MARK: - Rotate
 
-    /// If the log table has more than 100,000 rows, deletes the oldest
-    /// excess rows and runs a passive WAL checkpoint. The first call also
+    /// Trims to the retention target once the log exceeds the rotation threshold,
+    /// then runs a passive WAL checkpoint. The first call also
     /// enables asynchronous in-session checks; call it after migration completes.
     func rotateIfNeeded() {
         if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
@@ -1162,11 +1175,7 @@ final class LogStore {
             sql += " AND ts_ns <= ?"
             params.append(.int64(untilNs))
         }
-        if let search = search, !search.isEmpty {
-            let sanitized = sanitizeFTS5(search)
-            sql += " AND id IN (SELECT rowid FROM log_fts WHERE message MATCH ?)"
-            params.append(.text(sanitized))
-        }
+        appendSearchFilters(search, sql: &sql, params: &params)
 
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else {

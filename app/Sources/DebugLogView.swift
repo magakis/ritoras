@@ -292,6 +292,8 @@ struct DebugLogView: View {
     @State private var selectedComponents: Set<LogComponent> = Set(LogComponent.allCases)
     @State private var isCategoryFilterPresented = false
     @State private var searchText: String = ""
+    @State private var appliedSearchText: String = ""
+    private var logSearch: String? { appliedSearchText.isEmpty ? nil : appliedSearchText }
     @State private var timeRange: TimeRangeFilter = .all
     @State private var customDateRange = CustomDateRange(
         start: Date().addingTimeInterval(-3600),
@@ -372,6 +374,7 @@ struct DebugLogView: View {
                 pendingDeleteAction = .visible
                 executeDelete(.visible)
             }
+            .disabled(searchText != appliedSearchText)
             Button("Delete Older Than 1 Day", role: .destructive) {
                 pendingDeleteAction = .olderThan1Day
                 executeDelete(.olderThan1Day)
@@ -410,7 +413,17 @@ struct DebugLogView: View {
                 ActivityShareSheet(items: [shareSheetText])
             }
         }
-        .onChange(of: searchText) { _, _ in refresh() }
+        .task(id: searchText) { @MainActor [query = searchText] in
+            guard query != appliedSearchText else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+            } catch {
+                return // A newer search or view disappearance cancelled the delay.
+            }
+            guard !Task.isCancelled, query == searchText else { return }
+            appliedSearchText = query
+            refresh()
+        }
         .onChange(of: selectedFilter) { _, _ in refresh() }
         .onChange(of: selectedComponents) { _, _ in refresh() }
         .onChange(of: timeRange) { _, newValue in
@@ -595,7 +608,7 @@ struct DebugLogView: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundColor(.secondary)
-            TextField("Search logs", text: $searchText)
+            TextField("Search messages and payloads", text: $searchText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             if !searchText.isEmpty {
@@ -951,7 +964,7 @@ struct DebugLogView: View {
         let levels = levelFilterToSet()
         let components = componentsForQuery(componentSelection)
         let bounds = timeRangeToBounds()
-        let search = searchText.isEmpty ? nil : searchText
+        let search = logSearch
 
         let handle = beginQuery()
         refreshGeneration += 1
@@ -1357,7 +1370,7 @@ struct DebugLogView: View {
         let levels = levelFilterToSet()
         let components = componentsForQuery(selectedComponents)
         let bounds = timeRangeToBounds()
-        let search = searchText.isEmpty ? nil : searchText
+        let search = logSearch
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -1474,7 +1487,7 @@ struct DebugLogView: View {
         let levels = levelFilterToSet()
         let components = componentsForQuery(componentSelection)
         let bounds = timeRangeToBounds()
-        let search = searchText.isEmpty ? nil : searchText
+        let search = logSearch
         let gen = refreshGeneration
         let handle = beginQuery()
 
@@ -1542,7 +1555,7 @@ struct DebugLogView: View {
         let levels = levelFilterToSet()
         let components = componentsForQuery(componentSelection)
         let bounds = timeRangeToBounds()
-        let search = searchText.isEmpty ? nil : searchText
+        let search = logSearch
         let gen = refreshGeneration
         let handle = beginQuery()
 
@@ -1612,7 +1625,7 @@ struct DebugLogView: View {
         let levels = levelFilterToSet()
         let components = componentsForQuery(componentSelection)
         let bounds = timeRangeToBounds()
-        let search = searchText.isEmpty ? nil : searchText
+        let search = logSearch
 
         let handle = beginQuery()
         refreshGeneration += 1
