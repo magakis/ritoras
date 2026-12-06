@@ -13,6 +13,18 @@ function readableValue(value) {
   return String(value);
 }
 
+// Mirrors MetricKit's stored millisecond timestamp against exact session bounds.
+// A null result means the overlap section does not apply to this session.
+export function metricKitSessionOverlap(reports, { startedNs, endedNs }) {
+  if (endedNs == null || endedNs < startedNs) {
+    return null;
+  }
+  return reports.filter(({ timestampMs }) => {
+    const timestampNs = BigInt(timestampMs) * 1_000_000n;
+    return timestampNs >= startedNs && timestampNs <= endedNs;
+  });
+}
+
 function formatEntry(entry) {
   const timestamp = entry.timestamp ?? '—';
   const level = entry.level ? `[${String(entry.level).toUpperCase()}]` : '[—]';

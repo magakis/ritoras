@@ -46,11 +46,40 @@ final class MetricKitSubscriber: NSObject, MXMetricManagerSubscriber {
     static func loadReports() -> [MetricReport] {
         guard let url = fileURL() else { return [] }
         guard let content = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return parseReports(content).reports
+    }
 
-        let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
+    /// Attribution is never inferred from MetricKit; only the stored report time is compared.
+    static func reports(overlappingNs interval: ClosedRange<Int64>) throws
+        -> [(report: MetricReport, timestampMs: Int64)] {
+        try queue.sync {
+            guard let url = fileURL() else { throw CocoaError(.fileReadUnknown) }
+            let content: String
+            do {
+                content = try String(contentsOf: url, encoding: .utf8)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                return []
+            }
+            let parsed = parseReports(content)
+            guard !parsed.hasMalformedRows else { throw CocoaError(.fileReadCorruptFile) }
+            return parsed.reports.compactMap { report in
+                // The stored ISO format has millisecond precision. Recover that value
+                // before comparison so session bounds retain their nanosecond precision.
+                guard let ms = Int64(exactly: (report.timestamp.timeIntervalSince1970 * 1000).rounded()) else {
+                    return nil
+                }
+                let (ns, overflow) = ms.multipliedReportingOverflow(by: 1_000_000)
+                guard !overflow, interval.contains(ns) else { return nil }
+                return (report, ms)
+            }
+        }
+    }
+
+    private static func parseReports(_ content: String) -> (reports: [MetricReport], hasMalformedRows: Bool) {
         var reports: [MetricReport] = []
+        var hasMalformedRows = false
 
-        for line in lines {
+        for line in content.split(separator: "\n") {
             guard let data = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let id = obj["id"] as? Int,
@@ -59,12 +88,15 @@ final class MetricKitSubscriber: NSObject, MXMetricManagerSubscriber {
                   let kind = obj["kind"] as? String,
                   let summary = obj["summary"] as? String,
                   let rawJSON = obj["raw"] as? String
-            else { continue }
+            else {
+                hasMalformedRows = true
+                continue
+            }
 
             reports.append(MetricReport(id: id, timestamp: ts, kind: kind, summary: summary, rawJSON: rawJSON))
         }
 
-        return reports.sorted { $0.timestamp > $1.timestamp }
+        return (reports.sorted { $0.timestamp > $1.timestamp }, hasMalformedRows)
     }
 
     /// Deletes the stored MetricKit reports file.

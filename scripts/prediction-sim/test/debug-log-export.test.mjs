@@ -1,6 +1,34 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDebugLogExport } from '../lib/debug-log-export.mjs';
+import { buildDebugLogExport, metricKitSessionOverlap } from '../lib/debug-log-export.mjs';
+
+describe('MetricKit session overlap (unconfirmed)', () => {
+  const firstMs = 1_791_000_000_000;
+  const firstNs = BigInt(firstMs) * 1_000_000n;
+  const first = { timestampMs: firstMs };
+  const last = { timestampMs: firstMs + 1 };
+  const next = { timestampMs: firstMs + 2 };
+  const lastNs = firstNs + 1_000_000n;
+
+  it('uses the stored timestamp, with inclusive session boundaries', () => {
+    assert.deepEqual(metricKitSessionOverlap([next, last, first], {
+      startedNs: firstNs, endedNs: lastNs,
+    }), [last, first]);
+  });
+
+  it('does not round a nanosecond boundary to a neighboring report', () => {
+    assert.deepEqual(metricKitSessionOverlap([first, last], {
+      startedNs: firstNs + 1n, endedNs: lastNs - 1n,
+    }), []);
+  });
+
+  it('has no overlap section for an open or invalid interval', () => {
+    assert.equal(metricKitSessionOverlap([first], { startedNs: firstNs }), null);
+    assert.equal(metricKitSessionOverlap([first], {
+      startedNs: firstNs, endedNs: firstNs - 1n,
+    }), null);
+  });
+});
 
 describe('debug log range export formatting and accounting', () => {
   it('formats payloads in key order and joins entries without a trailing newline', () => {

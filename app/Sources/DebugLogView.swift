@@ -220,7 +220,7 @@ private func logDebugLogQueryPerformance(_ performance: DebugLogQueryPerformance
     FileLogger.shared.info(.performance, "Debug log query", payload: payload)
 }
 
-private func makeDebugLogQueryHandle() -> LogQueryHandle {
+func makeDebugLogQueryHandle() -> LogQueryHandle {
     LogStore.shared.makeQueryCancellationHandle { durationMilliseconds in
         logDebugLogQueryPerformance(
             DebugLogQueryPerformance(
@@ -285,6 +285,12 @@ private func daySeparatorView(for date: Date) -> some View {
 // MARK: - Debug Log View
 
 struct DebugLogView: View {
+    @EnvironmentObject private var dictationViewModel: DictationViewModel
+    @State private var selectedSession: LogStore.Session?
+    @State private var sessionQueryError: String?
+    @State private var isSessionPickerPresented = false
+    @State private var isSessionSharePresented = false
+    @AccessibilityFocusState private var isSessionControlFocused: Bool
     @State private var lines: [LogLine] = []
     @State private var diagnostics: [String] = []
     @State private var selectedIDs: Set<Int> = []
@@ -341,6 +347,7 @@ struct DebugLogView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            sessionControl
             levelFilter
             categoryTimeFilter
             customRangeControls
@@ -413,6 +420,21 @@ struct DebugLogView: View {
                 ActivityShareSheet(items: [shareSheetText])
             }
         }
+        .sheet(isPresented: $isSessionPickerPresented, onDismiss: {
+            isSessionControlFocused = true
+        }) {
+            DebugLogSessionPicker(selectedID: selectedSession?.id, select: selectSession)
+        }
+        .sheet(isPresented: $isSessionSharePresented, onDismiss: {
+            isSessionControlFocused = true
+        }) {
+            if let selectedSession {
+                DebugLogSessionShare(session: selectedSession, viewModel: dictationViewModel)
+            }
+        }
+        .task {
+            await Task.detached(priority: .utility) { SessionBundle.cleanupStaleExports() }.value
+        }
         .task(id: searchText) { @MainActor [query = searchText] in
             guard query != appliedSearchText else { return }
             do {
@@ -474,6 +496,29 @@ struct DebugLogView: View {
     }
 
     // MARK: - View Components
+
+    private var sessionControl: some View {
+        Button {
+            isSessionPickerPresented = true
+        } label: {
+            VStack(alignment: .leading) {
+                Text(selectedSession?.displayTitle ?? "All logs")
+                if let selectedSession {
+                    Text(selectedSession.displayOutcome)
+                        .font(.caption)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel("Log session")
+        .accessibilityValue(
+            selectedSession.map { "\($0.displayTitle), \($0.displayOutcome)" } ?? "All logs"
+        )
+        .accessibilityFocused($isSessionControlFocused)
+        .padding(.horizontal)
+        .padding(.vertical, 4)
+    }
 
     private var levelFilter: some View {
         Picker("Level", selection: $selectedFilter) {
@@ -546,23 +591,25 @@ struct DebugLogView: View {
                     .font(.caption)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    HStack {
-                        Spacer()
-                        Button(action: beginCustomRangeExport) {
-                            HStack(spacing: 6) {
-                                if isExportingCustomRange {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                } else {
-                                    Image(systemName: "doc.on.doc")
+                    if selectedSession == nil {
+                        HStack {
+                            Spacer()
+                            Button(action: beginCustomRangeExport) {
+                                HStack(spacing: 6) {
+                                    if isExportingCustomRange {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "doc.on.doc")
+                                    }
+                                    Text(isExportingCustomRange ? "Copying…" : "Copy Range")
                                 }
-                                Text(isExportingCustomRange ? "Copying…" : "Copy Range")
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .font(.caption)
+                            .disabled(isExportingCustomRange || showLargeExportConfirmation)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .font(.caption)
-                        .disabled(isExportingCustomRange || showLargeExportConfirmation)
                     }
                 }
                 .padding(.horizontal)
@@ -641,6 +688,19 @@ struct DebugLogView: View {
 
     private var mainList: some View {
         List(selection: $selectedIDs) {
+            if let selectedSession {
+                Section("Session diagnostics") {
+                    Text(selectedSession.id.uuidString)
+                        .font(.caption)
+                        .textSelection(.enabled)
+                        .accessibilityLabel("Session UUID \(selectedSession.id.uuidString)")
+                    Button("Share session bundle") { isSessionSharePresented = true }
+                        .disabled(sessionQueryError != nil)
+                    Text(SessionBundle.coverageNotice)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
             crashReportsSection
             diagnosticsSection
             if lines.isEmpty && diagnostics.isEmpty && crashReports.isEmpty {
@@ -673,6 +733,7 @@ struct DebugLogView: View {
             }
         }
         .listStyle(.plain)
+        .id(selectedSession?.id)
         .environment(\.editMode, $editMode)
     }
 
@@ -789,10 +850,23 @@ struct DebugLogView: View {
     }
 
     private var emptyStateRow: some View {
-        Text(selectedComponents.isEmpty ? "No categories selected" : "No database log entries yet")
+        Text(emptyStateMessage)
             .foregroundColor(.secondary)
             .frame(maxWidth: .infinity)
             .listRowBackground(Color.clear)
+    }
+
+    private var emptyStateMessage: String {
+        if let sessionQueryError { return sessionQueryError }
+        if selectedComponents.isEmpty { return "No categories selected" }
+        if selectedSession != nil {
+            if selectedFilter == .all, selectedComponents.count == LogComponent.allCases.count,
+               timeRange == .all, logSearch == nil {
+                return "No retained logs for this session."
+            }
+            return "No retained session logs match these filters."
+        }
+        return "No database log entries yet"
     }
 
     private var logLinesList: some View {
@@ -818,6 +892,7 @@ struct DebugLogView: View {
             scrubPII: scrubPII,
             onToggle: { toggleExpand(line.raw) },
             onLongPress: {
+                guard selectedSession == nil else { return }
                 withAnimation {
                     editMode = .active
                     selectedIDs.insert(line.id)
@@ -833,21 +908,27 @@ struct DebugLogView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .navigationBarLeading) {
-            editModeButton
+        if selectedSession == nil {
+            ToolbarItem(placement: .navigationBarLeading) {
+                editModeButton
+            }
         }
         ToolbarItem(placement: .navigationBarTrailing) {
             scrubPIIButton
         }
-        ToolbarItem(placement: .navigationBarTrailing) {
-            shareButton
+        if selectedSession == nil {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                shareButton
+            }
         }
         ToolbarItem(placement: .navigationBarTrailing) {
             refreshButton
         }
-        ToolbarItem(placement: .navigationBarTrailing) {
-            Button(action: { showDeleteConfirmation = true }) {
-                Image(systemName: "trash")
+        if selectedSession == nil {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button(action: { showDeleteConfirmation = true }) {
+                    Image(systemName: "trash")
+                }
             }
         }
     }
@@ -865,6 +946,8 @@ struct DebugLogView: View {
         Button(action: { scrubPII.toggle() }) {
             Image(systemName: scrubPII ? "person.crop.circle" : "person.crop.circle.badge.exclamationmark")
         }
+        .accessibilityLabel("Scrub displayed logs")
+        .accessibilityValue(scrubPII ? "On" : "Off")
     }
 
     private var shareButton: some View {
@@ -874,9 +957,10 @@ struct DebugLogView: View {
     }
 
     private var refreshButton: some View {
-        Button(action: refresh) {
+        Button(action: { refresh(updateSession: true) }) {
             Image(systemName: "arrow.clockwise")
         }
+        .accessibilityLabel("Refresh logs")
     }
 
     @ViewBuilder
@@ -895,6 +979,41 @@ struct DebugLogView: View {
     }
 
     // MARK: - Actions
+
+    private func selectSession(_ session: LogStore.Session?) {
+        guard session?.id != selectedSession?.id else {
+            selectedSession = session
+            refresh()
+            return
+        }
+        cancelActiveQuery()
+        cancelActiveDelete()
+        clearLoadedLogState()
+        expandedReportID = nil
+        editMode = .inactive
+        pendingDeleteAction = nil
+        showDeleteConfirmation = false
+        selectedSession = session
+        refresh()
+    }
+
+    private func reportSessionQueryFailure(_ error: Error, handle: LogQueryHandle) {
+        guard activeQueryHandle === handle, !handle.isCancelled, isViewVisible else { return }
+        activeQueryHandle = nil
+        clearLoadedLogState()
+        sessionQueryError = debugLogSessionError(error)
+    }
+
+    nonisolated private func queryValue<Value>(_ result: Result<Value, Error>,
+                                              handle: LogQueryHandle) -> Value? {
+        switch result {
+        case .success(let value):
+            return value
+        case .failure(let error):
+            DispatchQueue.main.async { reportSessionQueryFailure(error, handle: handle) }
+            return nil
+        }
+    }
 
     private func beginQuery() -> LogQueryHandle {
         cancelActiveQuery()
@@ -953,8 +1072,11 @@ struct DebugLogView: View {
         }
     }
 
-    private func refresh() {
+    private func refresh(updateSession: Bool = false) {
         cancelActiveCustomRangeExport()
+        sessionQueryError = nil
+        let session = selectedSession
+        let scope = DebugLogQueryScope(sessionID: session?.id)
         let componentSelection = selectedComponents
         guard !componentSelection.isEmpty else {
             clearFilteredLogResults()
@@ -975,11 +1097,21 @@ struct DebugLogView: View {
         DispatchQueue.global(qos: .userInitiated).async {
             defer { handle.finish() }
 
+            var refreshedSession = session
+            if updateSession, let session {
+                let result = Result {
+                    try LogStore.shared.sessions(kind: session.kind, cancellation: handle)
+                        .first { $0.id == session.id } ?? session
+                }
+                guard let updated = queryValue(result, handle: handle) else { return }
+                refreshedSession = updated
+            }
+            let currentSession = refreshedSession
             let recentQuery = measureDebugLogQuery(
                 action: "refresh_page",
                 includesFootprintDelta: true
             ) {
-                LogStore.shared.recent(
+                scope.recent(
                     limit: pageSize,
                     levels: levels,
                     components: components,
@@ -990,9 +1122,10 @@ struct DebugLogView: View {
             }
             logDebugLogQueryPerformance(recentQuery.performance)
             guard !handle.isCancelled else { return }
+            guard let newLines = queryValue(recentQuery.value, handle: handle) else { return }
 
             let countQuery = measureDebugLogQuery(action: "refresh_count") {
-                LogStore.shared.count(
+                scope.count(
                     levels: levels,
                     components: components,
                     sinceNs: bounds.sinceNs,
@@ -1003,16 +1136,15 @@ struct DebugLogView: View {
             logDebugLogQueryPerformance(countQuery.performance)
             guard !handle.isCancelled else { return }
 
+            guard let newCount = queryValue(countQuery.value, handle: handle) else { return }
             let diagnosticsQuery = measureDebugLogQuery(action: "refresh_diagnostics") {
-                LogStore.shared.recentDiagnostics(cancellation: handle)
+                session == nil ? LogStore.shared.recentDiagnostics(cancellation: handle) : []
             }
             logDebugLogQueryPerformance(diagnosticsQuery.performance)
+            let newDiagnostics = diagnosticsQuery.value
             guard !handle.isCancelled else { return }
 
-            let newLines = recentQuery.value
-            let newCount = countQuery.value
-            let newDiagnostics = diagnosticsQuery.value
-            let newCrashReports = MetricKitSubscriber.loadReports()
+            let newCrashReports = session == nil ? MetricKitSubscriber.loadReports() : []
 
             DispatchQueue.main.async {
                 guard activeQueryHandle === handle,
@@ -1026,6 +1158,7 @@ struct DebugLogView: View {
                     return
                 }
                 activeQueryHandle = nil
+                selectedSession = currentSession
                 let window = applyLogPage(
                     newLines,
                     direction: .newer,
@@ -1086,7 +1219,8 @@ struct DebugLogView: View {
 
     @MainActor
     private func beginCustomRangeExport() {
-        guard !isExportingCustomRange,
+        guard selectedSession == nil,
+              !isExportingCustomRange,
               activeCustomExportHandle == nil,
               timeRange == .custom else { return }
         let bounds = timeRangeToBounds()
@@ -1349,6 +1483,7 @@ struct DebugLogView: View {
     }
 
     private func executeDelete(_ action: DeleteAction) {
+        guard selectedSession == nil else { return }
         if case .crashReports = action {
             MetricKitSubscriber.clear()
             crashReports = []
@@ -1471,6 +1606,7 @@ struct DebugLogView: View {
     // MARK: - Pagination
 
     private func loadMore() {
+        let scope = DebugLogQueryScope(sessionID: selectedSession?.id)
         guard hasOlderRows else { return }
         let componentSelection = selectedComponents
         guard !componentSelection.isEmpty else {
@@ -1498,7 +1634,7 @@ struct DebugLogView: View {
                 action: "load_page",
                 includesFootprintDelta: true
             ) {
-                LogStore.shared.recent(
+                scope.recent(
                     limit: pageSize, beforeId: before,
                     levels: levels,
                     components: components,
@@ -1507,9 +1643,9 @@ struct DebugLogView: View {
                     search: search,
                     cancellation: handle)
             }
-            let more = pageQuery.value
             logDebugLogQueryPerformance(pageQuery.performance)
             guard !handle.isCancelled else { return }
+            guard let more = queryValue(pageQuery.value, handle: handle) else { return }
 
             guard !more.isEmpty else {
                 DispatchQueue.main.async {
@@ -1542,6 +1678,7 @@ struct DebugLogView: View {
     }
 
     private func loadNewer() {
+        let scope = DebugLogQueryScope(sessionID: selectedSession?.id)
         guard hasNewerRows else { return }
         guard !isLoadingMore, !isLoading else { return }
         guard let after = newestLoadedId else { return }
@@ -1566,7 +1703,7 @@ struct DebugLogView: View {
                 action: "load_newer_page",
                 includesFootprintDelta: true
             ) {
-                LogStore.shared.recent(
+                scope.recent(
                     limit: pageSize,
                     levels: levels,
                     components: components,
@@ -1577,9 +1714,9 @@ struct DebugLogView: View {
                     ascending: true,
                     cancellation: handle)
             }
-            let more = pageQuery.value
             logDebugLogQueryPerformance(pageQuery.performance)
             guard !handle.isCancelled else { return }
+            guard let more = queryValue(pageQuery.value, handle: handle) else { return }
 
             guard !more.isEmpty else {
                 DispatchQueue.main.async {
@@ -1615,6 +1752,7 @@ struct DebugLogView: View {
     }
 
     private func incrementalRefresh() {
+        let scope = DebugLogQueryScope(sessionID: selectedSession?.id)
         cancelActiveCustomRangeExport()
         let componentSelection = selectedComponents
         guard !componentSelection.isEmpty else {
@@ -1638,7 +1776,7 @@ struct DebugLogView: View {
                 action: "incremental_page",
                 includesFootprintDelta: true
             ) {
-                LogStore.shared.recent(
+                scope.recent(
                     limit: pageSize,
                     levels: levels,
                     components: components,
@@ -1649,14 +1787,14 @@ struct DebugLogView: View {
                     ascending: true,
                     cancellation: handle)
             }
-            let newer = recentQuery.value
             logDebugLogQueryPerformance(recentQuery.performance)
             guard !handle.isCancelled else { return }
+            guard let newer = queryValue(recentQuery.value, handle: handle) else { return }
 
             var newCount: Int?
             if !newer.isEmpty {
                 let countQuery = measureDebugLogQuery(action: "incremental_count") {
-                    LogStore.shared.count(
+                    scope.count(
                         levels: levels,
                         components: components,
                         sinceNs: bounds.sinceNs,
@@ -1664,7 +1802,8 @@ struct DebugLogView: View {
                         search: search,
                         cancellation: handle)
                 }
-                newCount = countQuery.value
+                guard let count = queryValue(countQuery.value, handle: handle) else { return }
+                newCount = count
                 logDebugLogQueryPerformance(countQuery.performance)
                 guard !handle.isCancelled else { return }
             }

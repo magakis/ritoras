@@ -619,19 +619,10 @@ struct ChunkSplitterSettingsView: View {
             }
         }
 
-        var coordinationError: NSError?
-        var zipError: Error?
-        NSFileCoordinator().coordinate(readingItemAt: stagedDirectory, options: .forUploading, error: &coordinationError) { zippedURL in
-            do {
-                try? fileManager.removeItem(at: zipURL)
-                try fileManager.copyItem(at: zippedURL, to: zipURL)
-            } catch {
-                zipError = error
-            }
+        if fileManager.fileExists(atPath: zipURL.path) {
+            try fileManager.removeItem(at: zipURL)
         }
-
-        if let zipError { throw zipError }
-        if let coordinationError { throw coordinationError }
+        try DiagnosticsZip.write(directory: stagedDirectory, to: zipURL)
         return zipURL
     }
 
