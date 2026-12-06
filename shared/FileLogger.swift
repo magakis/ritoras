@@ -196,14 +196,14 @@ final class FileLogger {
         let line = jsonString + "\n"
 
         // Container app writes to LogStore ONLY. Routine entries share a transaction
-        // per one-second window or full buffer. Crash-critical writes drain the
-        // buffer before committing synchronously through logDurable.
+        // per one-second window or full buffer. Errors and explicitly durable writes
+        // drain the buffer before committing synchronously.
         // Keyboard extension writes flat-file ONLY.
         // DB stores originals unscrubbed. Scrubbing happens at export (copy/share)
         // in DebugLogView, controlled by the scrubPII toggle.
         if !Self.isKeyboardExtension {
             withLogQueue {
-                if durable {
+                if durable || level == .error {
                     flushPendingLogsOnQueue()
                     LogStore.shared.insert(level, component, message, payload: payload, raw: jsonString)
                 } else {

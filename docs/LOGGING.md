@@ -19,17 +19,15 @@
 
 ## Persistence and crash survival
 
-Log level describes severity, not persistence. In the container app, every
-enabled ordinary `FileLogger` call—including `.warn` and `.error`—queues its
-LogStore insert asynchronously on a utility queue. Routine entries therefore
-do not block their caller on SQLite, but an entry still queued when the process
-is killed may be lost.
+Choose a log level by severity. In the container app, enabled ordinary
+`.debug`, `.info`, and `.warn` entries share a LogStore transaction. The
+buffer flushes after about one second or when it reaches 200 entries.
+An entry still buffered when the process is killed may be lost.
 
-Use the `FileLogger.shared.logDurable` API only for crash-critical
-app-process checkpoints. It runs the same synchronous LogStore
-insert/commit path before returning, with the existing WAL and
-`synchronous=NORMAL` semantics. Durability is explicit; choosing `.warn` or
-`.error` alone does not make an app-process entry synchronous.
+An `.error` flushes pending entries first, then commits synchronously before
+returning. Use `FileLogger.shared.logDurable` for crash-critical checkpoints
+at other levels. Both paths use the existing WAL and `synchronous=NORMAL`
+semantics.
 
 The keyboard extension continues to bypass LogStore and write to its flat file
 only. Its `.warn` and `.error` calls synchronously append and call
