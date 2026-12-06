@@ -102,7 +102,6 @@ class AppSettings: ObservableObject {
     @Published var streamAacEnabled: Bool = SharedConfig.Defaults.streamAacEnabledDefault
     @Published var streamAacSourceSampleRate: Int = SharedConfig.Defaults.streamAacSourceSampleRateDefault
     @Published var fullRecordingUploadEnabled: Bool = SharedConfig.Defaults.fullRecordingUploadEnabledDefault
-    @Published var dictationDiagnosticsAudioRetentionEnabled = DictationDiagnosticsAudioStore.isEnabled
 
     private var appGroupDefaults: UserDefaults?
     private var cancellables = Set<AnyCancellable>()
@@ -304,9 +303,6 @@ class AppSettings: ObservableObject {
         }.store(in: &cancellables)
         $fullRecordingUploadEnabled.dropFirst().sink { [weak self] newValue in
             self?.saveFullRecordingUploadEnabled(newValue)
-        }.store(in: &cancellables)
-        $dictationDiagnosticsAudioRetentionEnabled.dropFirst().sink { enabled in
-            DictationDiagnosticsAudioStore.shared.setEnabled(enabled)
         }.store(in: &cancellables)
     }
 
@@ -757,7 +753,6 @@ class AppSettings: ObservableObject {
         streamAacEnabled = SharedConfig.Defaults.streamAacEnabledDefault
         streamAacSourceSampleRate = SharedConfig.Defaults.streamAacSourceSampleRateDefault
         fullRecordingUploadEnabled = SharedConfig.Defaults.fullRecordingUploadEnabledDefault
-        dictationDiagnosticsAudioRetentionEnabled = DictationDiagnosticsAudioStore.enabledDefault
         saveChunkSplitterVADSource(chunkSplitterVADSource)
         saveSileroEvidenceConfiguration()
         updatingDerivedChunkSplitterValue = true

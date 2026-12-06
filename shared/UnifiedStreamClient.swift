@@ -111,7 +111,8 @@ actor UnifiedStreamClient {
 
     /// Creates a client from an HTTP(S) base URL, preserving its path before
     /// appending `/stream-unified`. Empty API keys omit the Authorization header.
-    init?(baseURL: String, apiKey: String? = nil) {
+    init?(baseURL: String, apiKey: String? = nil,
+          onTranscriptEvent: (@Sendable (UnifiedStreamServerMessage) -> Void)? = nil) {
         let base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var components = URLComponents(string: base),
               let scheme = components.scheme?.lowercased(),
@@ -132,7 +133,10 @@ actor UnifiedStreamClient {
         self.apiKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.eventStream = eventStream
         self.eventContinuation = eventContinuation
+        self.onTranscriptEvent = onTranscriptEvent
     }
+
+    private let onTranscriptEvent: (@Sendable (UnifiedStreamServerMessage) -> Void)?
 
     /// A bounded stream of server events and connection-state changes.
     func events() -> AsyncStream<UnifiedStreamClientEvent> {
@@ -440,14 +444,17 @@ actor UnifiedStreamClient {
         switch message {
         case .interim(let interim):
             transcript.consume(message)
+            onTranscriptEvent?(message)
             eventContinuation.yield(.interim(interim))
 
         case .finalSegment(let segment):
             transcript.consume(message)
+            onTranscriptEvent?(message)
             eventContinuation.yield(.finalSegment(segment))
 
         case .final(let final):
             transcript.consume(message)
+            onTranscriptEvent?(message)
             finalResult = final
             eventContinuation.yield(.final(final))
             resolveFinalWaiters(.final(final))

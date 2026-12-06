@@ -497,17 +497,12 @@ struct ChunkSplitterSettingsView: View {
 
         return Section {
             Toggle("Chunk Splitter Telemetry", isOn: $settings.chunkSplitterTelemetryEnabled)
-            Text("Records per-frame chunk-splitting decisions to a file next to the session audio, for offline replay and tuning.")
+            Text("Keeps a separate rolling history of chunk-splitting decisions for offline tuning. This does not control the latest dictation export.")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
             Toggle("Full Recording Upload", isOn: $settings.fullRecordingUploadEnabled)
             Text("Uploads the complete session recording before chunk splitting for diagnostics after each streamed transcription.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            Toggle("Keep Dictation Audio for Diagnostics", isOn: $settings.dictationDiagnosticsAudioRetentionEnabled)
-            Text("Keeps a local copy for up to 24 hours, with a 100 MiB total limit. This setting does not upload audio. Turning it off deletes these copies, not saved recovery recordings.")
                 .font(.caption)
                 .foregroundColor(.secondary)
 

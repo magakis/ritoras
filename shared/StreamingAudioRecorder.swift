@@ -2315,15 +2315,18 @@ private final class ConverterHolder: @unchecked Sendable {
 private final class DiskWriterHolder: @unchecked Sendable {
     private var audioFile: AVAudioFile?
     private var disabled = false
+    private var onWriteFailure: (@Sendable () -> Void)?
     private(set) var writtenSampleCount = 0
 
     /// Opens a WAV file for writing with the given format settings.
     /// Returns `false` on failure (sets the disabled flag internally).
-    func open(url: URL, settings: [String: Any]) -> Bool {
+    func open(url: URL, settings: [String: Any], onWriteFailure: (@Sendable () -> Void)?) -> Bool {
+        self.onWriteFailure = onWriteFailure
         writtenSampleCount = 0
         guard let file = try? AVAudioFile(forWriting: url, settings: settings) else {
             audioFile = nil
             disabled = true
+            onWriteFailure?()
             return false
         }
         audioFile = file
@@ -2342,6 +2345,7 @@ private final class DiskWriterHolder: @unchecked Sendable {
             FileLogger.shared.error(.audio, "stream WAV write failed — disabling disk recording")
             disabled = true
             audioFile = nil
+            onWriteFailure?()
         }
     }
 
@@ -2350,6 +2354,7 @@ private final class DiskWriterHolder: @unchecked Sendable {
     func close() {
         audioFile = nil
         disabled = true
+        onWriteFailure = nil
     }
 }
 
@@ -2698,7 +2703,8 @@ actor StreamingAudioRecorder {
         onChunk: @escaping ChunkHandler,
         onContinuousBuffer: ContinuousBufferHandler? = nil,
         onChunkSplitterState: ((ChunkSplitterFrameState) -> Void)? = nil,
-        telemetry: VADTelemetrySink? = nil
+        telemetry: VADTelemetrySink? = nil,
+        onRecordingWriteFailure: (@Sendable () -> Void)? = nil
     ) async throws {
         guard !isRecording else {
             throw StreamingRecorderError.alreadyStreaming
@@ -2762,7 +2768,7 @@ actor StreamingAudioRecorder {
 
         // Optionally open disk WAV writer for continuous recording
         if let wavURL = fileURL {
-            if !diskWriter.open(url: wavURL, settings: targetFormat.settings) {
+            if !diskWriter.open(url: wavURL, settings: targetFormat.settings, onWriteFailure: onRecordingWriteFailure) {
                 FileLogger.shared.error(.audio, "stream WAV open failed — disk recording disabled")
             } else {
                 sessionWAVURL = wavURL

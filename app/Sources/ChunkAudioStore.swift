@@ -36,11 +36,21 @@ final class ChunkAudioStore: @unchecked Sendable {
             return nil
         }
 
+        let url = sessionDirectory.appendingPathComponent("\(chunkId).wav")
+        do {
+            try Self.write(samples: samples, to: url)
+            return url
+        } catch {
+            FileLogger.shared.warn(.audio, "Chunk audio write failed")
+            return nil
+        }
+    }
+
+    static func write(samples: [Float], to url: URL) throws {
         let dataByteCount = samples.count * MemoryLayout<Int16>.size
         guard let dataSize = UInt32(exactly: dataByteCount),
               let chunkSize = UInt32(exactly: 36 + dataByteCount) else {
-            FileLogger.shared.warn(.audio, "Chunk audio write failed")
-            return nil
+            throw CocoaError(.fileWriteUnknown)
         }
 
         // AVAudioFile(forWriting:) traps in AudioToolboxCore/caulk on device (builds 316/319/321, symbolicated at ChunkAudioStore.write); this path uses plain byte I/O only.
@@ -91,14 +101,7 @@ final class ChunkAudioStore: @unchecked Sendable {
             }
         }
 
-        let url = sessionDirectory.appendingPathComponent("\(chunkId).wav")
-        do {
-            try wavData.write(to: url, options: .atomic)
-            return url
-        } catch {
-            FileLogger.shared.warn(.audio, "Chunk audio write failed")
-            return nil
-        }
+        try wavData.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     func removeSessionDirectory() {

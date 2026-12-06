@@ -2,6 +2,7 @@ import Foundation
 
 final class StreamingChunkSplitterTelemetry: @unchecked Sendable, VADTelemetrySink, VADTelemetryFlushable {
     private let writer: ChunkSplitterTelemetryFileWriter?
+    private let capture: DictationArtifactCapture?
     private let lock = NSLock()
     private var historicalFrames: [VADTelemetryFrame] = []
     private var tailFrames: [VADTelemetryFrame] = []
@@ -27,13 +28,17 @@ final class StreamingChunkSplitterTelemetry: @unchecked Sendable, VADTelemetrySi
     private static let maxEvents = 256
     private static let payloadBudgetBytes = 768 * 1024
 
-    init(writer: ChunkSplitterTelemetryFileWriter?) { self.writer = writer }
+    init(writer: ChunkSplitterTelemetryFileWriter?, capture: DictationArtifactCapture? = nil) {
+        self.writer = writer
+        self.capture = capture
+    }
 
     func flushIfNeeded() { writer?.flushIfNeeded() }
 
     func flush() { writer?.flush() }
 
     func frame(_ record: VADTelemetryFrame) {
+        capture?.append(.frame(record))
         writer?.frame(record)
         lock.lock()
         defer { lock.unlock() }
@@ -57,6 +62,7 @@ final class StreamingChunkSplitterTelemetry: @unchecked Sendable, VADTelemetrySi
     }
 
     func event(_ record: VADTelemetryEvent) {
+        capture?.append(.vadEvent(record))
         writer?.event(record)
         lock.lock()
         if events.count == Self.maxEvents {

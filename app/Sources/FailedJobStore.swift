@@ -11,9 +11,11 @@ struct FailedJobRecord: Codable, Equatable {
     var retryCount: Int
     var lastRetriedAt: Date?
     var server: String?
+    var artifactProvenance: DictationArtifactCapture.Provenance? = nil
 
     enum CodingKeys: String, CodingKey {
         case jobId, audioFilePath, errorMessage, recordedDurationSeconds, createdAt, retryCount, lastRetriedAt, server
+        case artifactProvenance
     }
 }
 
@@ -44,6 +46,7 @@ struct PendingJobRecord: Codable, Equatable {
     var uploadTerminalReason: String? = nil
     var uploadTerminalRecordedAt: Date? = nil
     var uploadTerminalNotifiedAt: Date? = nil
+    var artifactProvenance: DictationArtifactCapture.Provenance? = nil
 }
 
 // Custom decoder for backward compatibility with old `audioFileName` key.
@@ -58,6 +61,7 @@ extension FailedJobRecord {
         retryCount = try container.decode(Int.self, forKey: .retryCount)
         lastRetriedAt = try container.decodeIfPresent(Date.self, forKey: .lastRetriedAt)
         server = try container.decodeIfPresent(String.self, forKey: .server)
+        artifactProvenance = try container.decodeIfPresent(DictationArtifactCapture.Provenance.self, forKey: .artifactProvenance)
     }
 }
 
@@ -207,7 +211,8 @@ final class FailedJobStore: @unchecked Sendable {
             createdAt: Date(),
             retryCount: existing?.retryCount ?? 0,
             lastRetriedAt: existing?.lastRetriedAt,
-            server: pending.resolvedServer ?? pending.candidateServer)
+            server: pending.resolvedServer ?? pending.candidateServer,
+            artifactProvenance: pending.artifactProvenance ?? existing?.artifactProvenance)
         if let index = records.firstIndex(where: { $0.jobId == pending.jobId }) {
             records[index] = failed
         } else {

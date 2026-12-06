@@ -60,7 +60,7 @@ final class ChunkSplitterTelemetryFileWriter: @unchecked Sendable, VADTelemetryS
         if let appBuildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
             metadata["appBuildNumber"] = appBuildNumber
         }
-        if let line = serialize(metadata) {
+        if let line = Self.serialize(metadata) {
             pendingLines.append(line)
             pendingBytes += line.utf8.count
             flush(force: true)
@@ -69,7 +69,7 @@ final class ChunkSplitterTelemetryFileWriter: @unchecked Sendable, VADTelemetryS
     }
 
     func frame(_ record: VADTelemetryFrame) {
-        guard let line = jsonLine(for: record) else { return }
+        guard let line = Self.jsonLine(for: record) else { return }
         lock.lock()
         defer { lock.unlock() }
         pendingLines.append(line)
@@ -77,7 +77,7 @@ final class ChunkSplitterTelemetryFileWriter: @unchecked Sendable, VADTelemetryS
     }
 
     func event(_ record: VADTelemetryEvent) {
-        guard let line = jsonLine(for: record) else { return }
+        guard let line = Self.jsonLine(for: record) else { return }
         lock.lock()
         defer { lock.unlock() }
         pendingLines.append(line)
@@ -189,7 +189,7 @@ final class ChunkSplitterTelemetryFileWriter: @unchecked Sendable, VADTelemetryS
         }
     }
 
-    private func jsonLine(for record: VADTelemetryFrame) -> String? {
+    static func jsonLine(for record: VADTelemetryFrame) -> String? {
         var object: [String: Any] = [
             "t": "f",
             "q": Int(record.seq),
@@ -254,7 +254,7 @@ final class ChunkSplitterTelemetryFileWriter: @unchecked Sendable, VADTelemetryS
         return serialize(object)
     }
 
-    private func jsonLine(for record: VADTelemetryEvent) -> String? {
+    static func jsonLine(for record: VADTelemetryEvent) -> String? {
         var object: [String: Any] = [
             "t": "ev",
             "k": record.kind.rawValue
@@ -310,7 +310,7 @@ final class ChunkSplitterTelemetryFileWriter: @unchecked Sendable, VADTelemetryS
         return serialize(object)
     }
 
-    private func serialize(_ object: [String: Any]) -> String? {
+    private static func serialize(_ object: [String: Any]) -> String? {
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
               let line = String(data: data, encoding: .utf8) else {
             return nil
