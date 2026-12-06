@@ -144,41 +144,43 @@ class KeyboardViewController: UIInputViewController {
         return isSecure
     }
 
-    private var traceAttribution: KeystrokeTraceAttribution {
-        guard let keyboardAppearanceID else { return .unscoped }
-        return .init(appearanceID: keyboardAppearanceID, dictationID: tracePendingDictationID)
+    private final class TraceCaptureGeneration {}
+
+    private struct TraceAttribution {
+        let generation: TraceCaptureGeneration?
+        let dictationID: UUID?
+
+        static let unscoped = Self(generation: nil, dictationID: nil)
+    }
+
+    private var traceAttribution: TraceAttribution {
+        .init(generation: traceCaptureGeneration, dictationID: tracePendingDictationID)
     }
 
     private func appendTrace(
         _ event: KeystrokeTraceEvent,
-        attribution: KeystrokeTraceAttribution? = nil,
+        attribution: TraceAttribution? = nil,
         flushAt boundary: KeystrokeTraceFlushBoundary? = nil
     ) {
         let captured = attribution ?? traceAttribution
-        // A callback from a previous appearance can still run after capture restarts.
-        let current = captured.appearanceID == nil || captured.appearanceID == keyboardAppearanceID
-        keystrokeTrace.append(event, attribution: current ? captured : .unscoped, flushAt: boundary)
+        // Delayed work must not outlive its capture generation or inherit a new request.
+        let current = captured.generation === traceCaptureGeneration
+            && captured.dictationID == tracePendingDictationID
+        let wireAttribution = KeystrokeTraceAttribution(dictationID: current ? captured.dictationID : nil)
+        keystrokeTrace.append(event, attribution: wireAttribution, flushAt: boundary)
     }
 
-    private func recordTraceAppearance(_ action: KeystrokeTraceMetaAction, id: UUID) {
-        appendTrace(.meta(.init(action: action, sessionID: id.uuidString)),
-                    attribution: .init(appearanceID: id))
-    }
-
-    private func startKeystrokeTraceCapture(startingAppearanceID: UUID?) {
+    private func startKeystrokeTraceCapture() {
         if keystrokeTrace.startCapture() {
             traceRecordedPredictionStackLoaded = false
             traceRecordedTrigramLoaded = false
-        }
-        if let startingAppearanceID {
-            recordTraceAppearance(.sessionStarted, id: startingAppearanceID)
         }
         recordPredictionStackLoadedForTraceIfNeeded(attribution: traceAttribution)
         recordTrigramLoadedForTraceIfNeeded(attribution: traceAttribution)
     }
 
     private func recordPredictionStackLoadedForTraceIfNeeded(
-        attribution: KeystrokeTraceAttribution = .unscoped
+        attribution: TraceAttribution = .unscoped
     ) {
         guard !traceRecordedPredictionStackLoaded,
               SharedPredictionStack.shared.isReady,
@@ -194,7 +196,7 @@ class KeyboardViewController: UIInputViewController {
         traceRecordedPredictionStackLoaded = true
     }
 
-    private func recordTrigramLoadedForTraceIfNeeded(attribution: KeystrokeTraceAttribution) {
+    private func recordTrigramLoadedForTraceIfNeeded(attribution: TraceAttribution) {
         guard !traceRecordedTrigramLoaded,
               SharedPredictionStack.shared.isTrigramReady,
               keystrokeTrace.isCapturing else { return }
@@ -231,7 +233,7 @@ class KeyboardViewController: UIInputViewController {
     private func captureTraceSkip(
         _ skip: KeystrokeTraceDecisionSkip,
         secureInputAvailable: Bool = true,
-        attribution: KeystrokeTraceAttribution? = nil
+        attribution: TraceAttribution? = nil
     ) {
         let isSecure = secureInputAvailable ? traceInputIsSecure : lastTraceInputWasSecure
         if isSecure {
@@ -251,7 +253,7 @@ class KeyboardViewController: UIInputViewController {
         typedLiteralLogProbMargin: Double? = nil,
         absoluteLogProbFloor: Double? = nil,
         checkedWord: String? = nil,
-        attribution: KeystrokeTraceAttribution? = nil
+        attribution: TraceAttribution? = nil
     ) {
         captureTraceSkip(
             KeystrokeTraceDecisionSkip(
@@ -271,7 +273,7 @@ class KeyboardViewController: UIInputViewController {
 
     private func captureTraceQueuedCorrection(
         _ queued: KeystrokeTraceDecisionQueued,
-        attribution: KeystrokeTraceAttribution
+        attribution: TraceAttribution
     ) {
         guard !traceInputIsSecure else {
             appendTraceRedactionMarker(attribution: attribution)
@@ -281,7 +283,7 @@ class KeyboardViewController: UIInputViewController {
     }
 
     private func appendTraceRedactionMarker(
-        attribution: KeystrokeTraceAttribution? = nil,
+        attribution: TraceAttribution? = nil,
         flushAt boundary: KeystrokeTraceFlushBoundary? = nil
     ) {
         appendTrace(
@@ -536,7 +538,7 @@ class KeyboardViewController: UIInputViewController {
     private var pendingRequestId: UUID? {
         get { UUID(uuidString: UserDefaults.standard.string(forKey: "ritoras_pending_id") ?? "") }
         set {
-            tracePendingDictationID = keyboardAppearanceID == nil ? nil : newValue
+            tracePendingDictationID = traceCaptureGeneration == nil ? nil : newValue
             completedResultAwaitingFocusID = nil
             if let newValue = newValue {
                 UserDefaults.standard.set(newValue.uuidString, forKey: "ritoras_pending_id")
@@ -752,22 +754,18 @@ class KeyboardViewController: UIInputViewController {
         scheduleFocusSeededSuggestionRefresh()
     }
 
-    private var keyboardAppearanceID: UUID?
-    // A persisted pending request may outlive this appearance's ownership.
+    private var traceCaptureGeneration: TraceCaptureGeneration?
+    // A persisted request can be resumed for delivery without resuming trace attribution.
     private var tracePendingDictationID: UUID?
-    private var synchronousSuggestionTraceAttribution: KeystrokeTraceAttribution?
+    private var synchronousSuggestionTraceAttribution: TraceAttribution?
 
     override func viewWillAppear(_ animated: Bool) {
-        var startingAppearanceID: UUID?
-        if keyboardAppearanceID == nil {
-            let id = UUID()
-            keyboardAppearanceID = id
-            startingAppearanceID = id
-            FileLogger.shared.info(.keyboard, "viewWillAppear",
-                                   session: .init(id: id, lifecycle: .start(.keyboardAppearance)))
+        if traceCaptureGeneration == nil {
+            traceCaptureGeneration = TraceCaptureGeneration()
+            FileLogger.shared.info(.keyboard, "viewWillAppear")
         }
         super.viewWillAppear(animated)
-        startKeystrokeTraceCapture(startingAppearanceID: startingAppearanceID)
+        startKeystrokeTraceCapture()
         installOrUpdateHeightConstraint()
         view.setNeedsLayout()
         view.layoutIfNeeded()
@@ -859,13 +857,11 @@ class KeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if let id = keyboardAppearanceID {
-            recordTraceAppearance(.sessionEnded, id: id)
-            FileLogger.shared.info(.keyboard, "viewWillDisappear",
-                                   session: .init(id: id, lifecycle: .end(.keyboardAppearance, outcome: nil)))
-            keyboardAppearanceID = nil
-            tracePendingDictationID = nil
+        if traceCaptureGeneration != nil {
+            FileLogger.shared.info(.keyboard, "viewWillDisappear")
         }
+        traceCaptureGeneration = nil
+        tracePendingDictationID = nil
         keystrokeTrace.stopCapture()
         shedPredictionEngine()
 
@@ -2858,7 +2854,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
     /// activation coalesce through the same local lookup and server dispatch path.
     private func scheduleSuggestionRefresh(
         coalescing: TimeInterval = 0.03,
-        attribution: KeystrokeTraceAttribution? = nil
+        attribution: TraceAttribution? = nil
     ) {
         suggestionRefreshWorkItem?.cancel()
         let capturedAttribution = attribution ?? traceAttribution
@@ -3614,7 +3610,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         rawLMLogProb: Double?,
         conditionalLMLogProb: Double?,
         typedLiteralRawLMLogProb: Double?,
-        attribution: KeystrokeTraceAttribution
+        attribution: TraceAttribution
     ) {
         var correctionApplied = false
         defer {
@@ -3754,7 +3750,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         capturedToken: UInt64,
         rawLMLogProb: Double?,
         typedLiteralRawLMLogProb: Double?,
-        attribution: KeystrokeTraceAttribution
+        attribution: TraceAttribution
     ) {
         if self.view.window == nil {
             captureTraceSkip(
@@ -3882,7 +3878,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         capturedEpoch: UInt64,
         capturedDocId: UUID,
         capturedToken: UInt64,
-        attribution: KeystrokeTraceAttribution
+        attribution: TraceAttribution
     ) {
         if self.view.window == nil {
             captureTraceSkip(

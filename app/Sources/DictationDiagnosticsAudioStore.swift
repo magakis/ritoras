@@ -1,22 +1,5 @@
 import Foundation
 
-struct DictationDiagnosticsAttachment: Sendable {
-    enum Kind: String, Sendable {
-        case audio
-        case vadTelemetry
-    }
-
-    enum Availability: String, Sendable {
-        case present
-        case missing
-    }
-
-    let kind: Kind
-    let availability: Availability
-    let url: URL?
-    var lease: DictationDiagnosticsAudioStore.ExportLease? = nil
-}
-
 final class DictationDiagnosticsAudioStore: @unchecked Sendable {
     static let shared = DictationDiagnosticsAudioStore()
     private static let legacyEnabledKey = "dictationDiagnosticsAudioRetentionEnabled"
@@ -212,22 +195,6 @@ extension DictationDiagnosticsAudioStore {
     // evidence the mode never produced.
     func pinFinalizedSource(at url: URL) -> PinnedSource {
         PinnedSource(url)
-    }
-
-    func committedAttachments(for id: UUID) async -> [DictationDiagnosticsAttachment] {
-        do {
-            guard let metadata = try await latestMetadata(), metadata.id == id,
-                  let lease = try await acquireExportLease(for: id, generation: metadata.generation) else { return [] }
-            let audio: Part = metadata.mode == .batch ? .batchAudio : .streamAudio
-            return [(DictationDiagnosticsAttachment.Kind.audio, audio), (.vadTelemetry, .vadTelemetry)].map { kind, part in
-                let url = lease.url(for: part)
-                return DictationDiagnosticsAttachment(
-                    kind: kind, availability: url == nil ? .missing : .present, url: url, lease: lease)
-            }
-        } catch {
-            FileLogger.shared.warn(.audio, "Could not read committed dictation attachments", session: .init(id: id))
-            return []
-        }
     }
 
     func writeEvidence(_ evidence: DictationArtifactCapture.Evidence, in candidate: Candidate) async throws {

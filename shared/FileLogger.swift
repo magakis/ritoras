@@ -610,7 +610,7 @@ final class FileLogger {
 // MARK: - LogLine
 
 enum LogSessionKind: String {
-    case dictation, keyboardAppearance
+    case dictation
 }
 
 struct LogSessionMetadata {
@@ -646,6 +646,7 @@ struct LogSessionMetadata {
 
     init?(fields: [String: String]) {
         guard let id = fields["id"].flatMap({ UUID(uuidString: $0) }) else { return nil }
+        // Retired appearance lifecycle metadata is ignored by both log decoders.
         let kind = fields["kind"].flatMap { LogSessionKind(rawValue: $0) }
         let outcome = fields["outcome"]
         switch (fields["lifecycle"], kind, outcome) {

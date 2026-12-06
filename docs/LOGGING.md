@@ -44,13 +44,11 @@ Pass `session: LogSessionMetadata(id: requestID)` to `log`, `logDurable`,
 or a level helper when the work belongs to a known dictation. Use the full
 request UUID across async callbacks and retries; capture it when scheduling
 the work, rather than looking up the current dictation when it completes.
-Use a fresh UUID per keyboard appearance for work explicitly scoped to that
-appearance. A known dictation takes precedence; leave unrelated logs untagged.
+Leave unrelated logs, including keyboard visibility events, untagged.
 
-On the accepted start, add `lifecycle: .start(.dictation)` or
-`.start(.keyboardAppearance)` to that metadata. On termination, use
-`.end(kind, outcome: ...)` with the same UUID and kind. Use a short outcome
-without user content. Don't re-register starts on retries, infer a start from
+On the accepted start, add `lifecycle: .start(.dictation)` to that metadata.
+On termination, use `.end(.dictation, outcome: ...)` with the same UUID.
+Use a short outcome without user content. Don't re-register starts on retries, infer a start from
 activity, or change the log level just because a row is tagged. Use
 `eventTimestamp:` when recording an event captured earlier; otherwise the
 logger captures the call time.
@@ -58,8 +56,9 @@ logger captures the call time.
 The keyboard writes attribution to its flat file and ships it with the event
 time over `/logs`. Debug entries still reach the shipper with keyboard
 verbosity off, but the receiving app applies its own debug filter. Legacy
-batches remain readable; malformed optional attribution is treated as
-untagged rather than rejecting the log. A receipt is not a persistence claim.
+batches remain readable; retired appearance lifecycle metadata and malformed
+optional attribution are treated as untagged rather than rejecting the log.
+A receipt is not a persistence claim.
 
 ---
 

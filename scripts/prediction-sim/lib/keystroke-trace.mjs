@@ -322,14 +322,11 @@ function canonicalTraceID(id) {
   return id.toUpperCase();
 }
 
-export function traceRecordMatchesSession(record, { kind, id }) {
-  const sessionID = canonicalTraceID(id);
-  if (sessionID === undefined || record.schemaVersion !== TRACE_SCHEMA_VERSION) return false;
-  switch (kind) {
-    case 'keyboardAppearance': return canonicalTraceID(record.appearanceID) === sessionID;
-    case 'dictation': return canonicalTraceID(record.dictationID) === sessionID;
-    default: return false;
-  }
+export function traceRecordMatchesDictation(record, id) {
+  const dictationID = canonicalTraceID(id);
+  return dictationID !== undefined
+    && record.schemaVersion === TRACE_SCHEMA_VERSION
+    && canonicalTraceID(record.dictationID) === dictationID;
 }
 
 export function encodeTraceRecord(event, timestamp = new Date().toISOString(), attribution = {}) {
@@ -338,7 +335,6 @@ export function encodeTraceRecord(event, timestamp = new Date().toISOString(), a
     schemaVersion: TRACE_SCHEMA_VERSION,
     timestamp,
     event,
-    appearanceID: canonicalTraceID(attribution.appearanceID),
     dictationID: canonicalTraceID(attribution.dictationID),
   });
   return Buffer.from(`${stableStringify(record)}\n`, 'utf8');

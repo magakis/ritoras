@@ -139,7 +139,7 @@ enum KeystrokeTraceFileStore {
     }
 
     /// Returns retained, validated NDJSON in segment order; empty means no exact matches.
-    static func exportTrace(for session: KeystrokeTraceSession) throws -> Data {
+    static func exportTrace(forDictationID dictationID: UUID) throws -> Data {
         try queue.sync {
             let directoryURL = try storeDirectoryURL()
             let state = try loadReceiverState(in: directoryURL)
@@ -173,7 +173,7 @@ enum KeystrokeTraceFileStore {
                     guard record.schemaVersion == KeystrokeTraceRecord.currentSchemaVersion else {
                         throw KeystrokeTraceFileStoreError.unsupportedSegmentSchema(fileName)
                     }
-                    if record.matches(session) {
+                    if record.dictationID == dictationID {
                         result.append(contentsOf: data[lineStart...index])
                     }
                     lineStart = data.index(after: index)

@@ -791,10 +791,6 @@ final class DictationViewModel: ObservableObject {
         replacementFinalizingSessionIDs.contains(id) && activeID != id
     }
 
-    func diagnosticsAttachments(for id: UUID) async -> [DictationDiagnosticsAttachment] {
-        await DictationDiagnosticsAudioStore.shared.committedAttachments(for: id)
-    }
-
     private func finishArtifactCapture(
         _ id: UUID, audio: URL?, server: String? = nil, delivered: String? = nil,
         outcome: DictationDiagnosticsAudioStore.Outcome

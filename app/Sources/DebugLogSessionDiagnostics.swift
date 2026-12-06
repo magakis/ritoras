@@ -54,8 +54,7 @@ extension LogStore.Session {
     }
 
     var displayTitle: String {
-        let name = kind == .dictation ? "Dictation" : "Keyboard appearance"
-        return "\(name) · \(started.formatted(date: .abbreviated, time: .standard))"
+        "Dictation · \(started.formatted(date: .abbreviated, time: .standard))"
     }
 
     var displayOutcome: String {
@@ -83,7 +82,6 @@ struct DebugLogSessionPicker: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var dictations: [LogStore.Session] = []
-    @State private var appearances: [LogStore.Session] = []
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var latest: SessionBundle.Target?
@@ -108,8 +106,7 @@ struct DebugLogSessionPicker: View {
                             Button("Cancel export", action: cancelExport).buttonStyle(.borderless)
                         }
                     }
-                    sessionSection("Dictations", sessions: dictations)
-                    sessionSection("Keyboard appearances", sessions: appearances)
+                    dictationsSection
                 }
             }
             .navigationTitle("Log sessions")
@@ -138,12 +135,12 @@ struct DebugLogSessionPicker: View {
         }
     }
 
-    private func sessionSection(_ title: String, sessions: [LogStore.Session]) -> some View {
-        Section(title) {
-            if sessions.isEmpty {
+    private var dictationsSection: some View {
+        Section("Dictations") {
+            if dictations.isEmpty {
                 Text("No recorded starts").foregroundColor(.secondary)
             }
-            ForEach(sessions) { session in
+            ForEach(dictations) { session in
                 HStack {
                     let target = latest.flatMap { $0.session.id == session.id ? $0 : nil }
                     Button { choose(session) } label: {
@@ -204,20 +201,17 @@ struct DebugLogSessionPicker: View {
         guard !Task.isCancelled else { return }
         let handle = makeDebugLogQueryHandle()
         dictations = []
-        appearances = []
         do {
             let result = try await withTaskCancellationHandler {
                 try await Task.detached(priority: .userInitiated) {
                     defer { handle.finish() }
-                    return try (LogStore.shared.sessions(kind: .dictation, cancellation: handle),
-                                LogStore.shared.sessions(kind: .keyboardAppearance, cancellation: handle))
+                    return try LogStore.shared.sessions(kind: .dictation, cancellation: handle)
                 }.value
             } onCancel: {
                 handle.cancel()
             }
             guard !Task.isCancelled else { return }
-            dictations = result.0
-            appearances = result.1
+            dictations = result
         } catch {
             guard !Task.isCancelled else { return }
             loadError = debugLogSessionError(error)
@@ -495,7 +489,7 @@ enum SessionBundle {
         let name = "Keystroke trace"
         let file = "trace.ndjson"
         do {
-            let data = try KeystrokeTraceFileStore.exportTrace(for: .dictation(id))
+            let data = try KeystrokeTraceFileStore.exportTrace(forDictationID: id)
             guard !data.isEmpty else { return Part(name, .unavailable, "No retained exact trace rows.") }
             var output = data
             if scrub {

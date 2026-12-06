@@ -260,6 +260,9 @@ final class LogStore {
           outcome TEXT,
           latest_activity_ns INTEGER NOT NULL
         );
+        """),
+        (3, """
+        DELETE FROM log_session WHERE kind = 'keyboardAppearance';
         """)
     ]
 
@@ -655,20 +658,19 @@ final class LogStore {
         // A missing end is not proof of liveness. Give open known starts with recent
         // activity a grace period outside the historical limit.
         let staleBefore = Int64(Date().timeIntervalSince1970 * 1e9) - 86_400_000_000_000
-        for kind in [LogSessionKind.dictation, .keyboardAppearance] {
-            try stepSessionWrite(db, """
-                DELETE FROM log_session WHERE id IN (
-                    SELECT id FROM log_session WHERE kind = ? AND started_ns IS NOT NULL
-                    ORDER BY started_ns DESC, id DESC LIMIT -1 OFFSET 100
-                ) AND (ended_ns IS NOT NULL OR latest_activity_ns < ?)
-                """, [.text(kind.rawValue), .int64(staleBefore)])
-            try stepSessionWrite(db, """
-                DELETE FROM log_session WHERE id IN (
-                    SELECT id FROM log_session WHERE kind = ? AND started_ns IS NULL
-                    ORDER BY latest_activity_ns DESC, id DESC LIMIT -1 OFFSET 100
-                )
-                """, [.text(kind.rawValue)])
-        }
+        let kind = LogSessionKind.dictation.rawValue
+        try stepSessionWrite(db, """
+            DELETE FROM log_session WHERE id IN (
+                SELECT id FROM log_session WHERE kind = ? AND started_ns IS NOT NULL
+                ORDER BY started_ns DESC, id DESC LIMIT -1 OFFSET 100
+            ) AND (ended_ns IS NOT NULL OR latest_activity_ns < ?)
+            """, [.text(kind), .int64(staleBefore)])
+        try stepSessionWrite(db, """
+            DELETE FROM log_session WHERE id IN (
+                SELECT id FROM log_session WHERE kind = ? AND started_ns IS NULL
+                ORDER BY latest_activity_ns DESC, id DESC LIMIT -1 OFFSET 100
+            )
+            """, [.text(kind)])
     }
 
     func sessions(kind: LogSessionKind, cancellation: LogQueryHandle? = nil) throws -> [Session] {
