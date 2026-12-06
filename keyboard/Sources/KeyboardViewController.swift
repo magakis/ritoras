@@ -701,7 +701,7 @@ class KeyboardViewController: UIInputViewController {
         // fully relaunched keyboard process can recover the result.
         if let id = pendingRequestId {
             FileLogger.shared.info(.keyboard, "viewDidAppear — resuming pending dictation",
-                                   payload: ["pendingRequestId": id.uuidString])
+                                   payload: ["pendingRequestId": id.uuidString], session: .init(id: id))
             appearRefreshTask?.cancel()
             appearRefreshTask = Task { @MainActor [weak self] in
                 await self?.reconcilePendingDictationOnReappear(id: id)
@@ -717,7 +717,15 @@ class KeyboardViewController: UIInputViewController {
         scheduleFocusSeededSuggestionRefresh()
     }
 
+    private var keyboardAppearanceID: UUID?
+
     override func viewWillAppear(_ animated: Bool) {
+        if keyboardAppearanceID == nil {
+            let id = UUID()
+            keyboardAppearanceID = id
+            FileLogger.shared.info(.keyboard, "viewWillAppear",
+                                   session: .init(id: id, lifecycle: .start(.keyboardAppearance)))
+        }
         super.viewWillAppear(animated)
         startKeystrokeTraceCapture()
         installOrUpdateHeightConstraint()
@@ -811,9 +819,13 @@ class KeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        if let id = keyboardAppearanceID {
+            FileLogger.shared.info(.keyboard, "viewWillDisappear",
+                                   session: .init(id: id, lifecycle: .end(.keyboardAppearance, outcome: nil)))
+            keyboardAppearanceID = nil
+        }
         keystrokeTrace.stopCapture()
         shedPredictionEngine()
-        FileLogger.shared.info(.keyboard, "viewWillDisappear")
 
         // Cancel timers so they don't fire across app switches.
         // Darwin observers are intentionally kept alive: dictation may complete
@@ -1143,7 +1155,7 @@ class KeyboardViewController: UIInputViewController {
 
         FileLogger.shared.info(.keyboard, "Mic: adopted active dictation",
                                payload: ["id": String(payload.id.uuidString.prefix(8)),
-                                         "status": payload.status.rawValue])
+                                         "status": payload.status.rawValue], session: .init(id: payload.id))
         startSnapshotPolling()
         startSnapshotRefreshIfNeeded(afterCurrentRefresh: true)
         requestStop()
@@ -1159,7 +1171,7 @@ class KeyboardViewController: UIInputViewController {
             payload: ["id": String(id.uuidString.prefix(8)),
                       "group": SharedConfig.Defaults.appGroupId,
                       "path": SharedConfig.snapshotFilePathDescription(),
-                      "containerAvailable": AppGroupResolver.shared.containerAvailable])
+                      "containerAvailable": AppGroupResolver.shared.containerAvailable], session: .init(id: id))
         pendingRequestStart = Date().timeIntervalSince1970
 
         // Capture the document identifier of the current text field so
@@ -1167,11 +1179,11 @@ class KeyboardViewController: UIInputViewController {
         dictationTargetDocId = safeDocumentIdentifier()
 
         FileLogger.shared.debug(.keyboard, "dictation start footprint",
-            payload: ["id": id.uuidString, "footprint": MemoryMonitor.currentFootprint()])
+            payload: ["id": id.uuidString, "footprint": MemoryMonitor.currentFootprint()], session: .init(id: id))
 
         FileLogger.shared.debug(.keyboard, "openContainerApp", payload: [
             "id": id.uuidString
-        ])
+        ], session: .init(id: id))
 
         // Build URL with id query param
         var components = URLComponents(url: SharedConfig.Defaults.dictateURL, resolvingAgainstBaseURL: false)!
@@ -1187,12 +1199,12 @@ class KeyboardViewController: UIInputViewController {
 
         // Use responder chain traversal — extensionContext.open() does NOT work for keyboard extensions
         FileLogger.shared.info(.keyboard, "Opening container app for dictation",
-                               payload: ["id": id.uuidString, "url": url.absoluteString])
+                               payload: ["id": id.uuidString, "url": url.absoluteString], session: .init(id: id))
 
         let opened = openURL(url, id: id)
         if !opened {
             FileLogger.shared.error(.keyboard, "Failed to traverse responder chain",
-                                    payload: ["url": url.absoluteString, "id": id.uuidString])
+                                    payload: ["url": url.absoluteString, "id": id.uuidString], session: .init(id: id))
             pendingRequestId = nil
             dictationTargetDocId = nil
             state = .error("Couldn't open Ritoras app. Make sure it's installed.")
@@ -1223,11 +1235,11 @@ class KeyboardViewController: UIInputViewController {
                         guard let self = self else { return }
                         if success {
                             FileLogger.shared.info(.keyboard, "Container app opened successfully, waiting for dictation",
-                                                   payload: ["id": id.uuidString])
+                                                   payload: ["id": id.uuidString], session: .init(id: id))
                             self.startWaitingForDictation(id: id)
                         } else {
                             FileLogger.shared.error(.keyboard, "Failed to open container app",
-                                                    payload: ["id": id.uuidString])
+                                                    payload: ["id": id.uuidString], session: .init(id: id))
                             self.state = .error("Couldn't open Ritoras app. Make sure it's installed.")
                         }
                     }
@@ -1242,7 +1254,7 @@ class KeyboardViewController: UIInputViewController {
     private func startWaitingForDictation(id: UUID) {
         FileLogger.shared.debug(.keyboard, "darwin observer registered", payload: [
             "id": id.uuidString
-        ])
+        ], session: .init(id: id))
 
         registerStateChangedObserver()
 
@@ -1323,13 +1335,13 @@ class KeyboardViewController: UIInputViewController {
                 FileLogger.shared.debug(.keyboard, "snapshot read: hit (file fast path)",
                                         payload: ["status": filePayload.status.rawValue,
                                                   "rev": fileRev,
-                                                  "id": String(filePayload.id.uuidString.prefix(8))])
+                                                  "id": String(filePayload.id.uuidString.prefix(8))], session: .init(id: id))
                 return filePayload
             }
         }
         // Fallback: app-group UserDefaults snapshot (cfprefsd, ~1–2s propagation).
         guard let payload = SharedConfig.dictationSnapshot() else {
-            FileLogger.shared.debug(.keyboard, "snapshot read: miss no snapshot")
+            FileLogger.shared.debug(.keyboard, "snapshot read: miss no snapshot", session: .init(id: id))
             return nil
         }
         guard payload.id == id else {
@@ -1341,14 +1353,14 @@ class KeyboardViewController: UIInputViewController {
         let rev = payload.revision ?? 0
         guard rev > lastSeenSnapshotRevision else {
             FileLogger.shared.debug(.keyboard, "snapshot read: miss revision stale",
-                                    payload: ["lastSeen": lastSeenSnapshotRevision, "payload": rev])
+                                    payload: ["lastSeen": lastSeenSnapshotRevision, "payload": rev], session: .init(id: id))
             return nil
         }
         lastSeenSnapshotRevision = rev
         FileLogger.shared.debug(.keyboard, "snapshot read: hit",
                                 payload: ["status": payload.status.rawValue,
                                           "rev": rev,
-                                          "id": String(payload.id.uuidString.prefix(8))])
+                                          "id": String(payload.id.uuidString.prefix(8))], session: .init(id: id))
         return payload
     }
 
@@ -1369,21 +1381,22 @@ class KeyboardViewController: UIInputViewController {
             FileLogger.shared.debug(.keyboard, "snapshot reappear read: hit (file)",
                                     payload: ["status": filePayload.status.rawValue,
                                               "rev": filePayload.revision ?? 0,
-                                              "id": String(filePayload.id.uuidString.prefix(8))])
+                                              "id": String(filePayload.id.uuidString.prefix(8))], session: .init(id: id))
             return filePayload
         }
         // Fallback: app-group UserDefaults snapshot.
         guard let payload = SharedConfig.dictationSnapshot(),
               payload.id == id else {
-            FileLogger.shared.debug(.keyboard, "snapshot reappear read: miss no snapshot")
-            FileLogger.shared.debug(.keyboard, "snapshot reappear miss", payload: ["group": SharedConfig.Defaults.appGroupId, "containerAvailable": AppGroupResolver.shared.containerAvailable, "id": String(id.uuidString.prefix(8))])
+            FileLogger.shared.debug(.keyboard, "snapshot reappear read: miss no snapshot", session: .init(id: id))
+            FileLogger.shared.debug(.keyboard, "snapshot reappear miss", payload: ["group": SharedConfig.Defaults.appGroupId, "containerAvailable": AppGroupResolver.shared.containerAvailable, "id": String(id.uuidString.prefix(8))],
+                                    session: .init(id: id))
             return nil
         }
         lastSeenSnapshotRevision = max(lastSeenSnapshotRevision, payload.revision ?? 0)
         FileLogger.shared.debug(.keyboard, "snapshot reappear read: hit (defaults)",
                                 payload: ["status": payload.status.rawValue,
                                           "rev": payload.revision ?? 0,
-                                          "id": String(payload.id.uuidString.prefix(8))])
+                                          "id": String(payload.id.uuidString.prefix(8))], session: .init(id: id))
         return payload
     }
 
@@ -1403,7 +1416,7 @@ class KeyboardViewController: UIInputViewController {
             return
         }
         FileLogger.shared.debug(.keyboard, "refreshFromSharedState entry",
-                                payload: ["id": String(id.uuidString.prefix(8))])
+                                payload: ["id": String(id.uuidString.prefix(8))], session: .init(id: id))
 
         // App-group snapshot is the PRIMARY channel
         if let payload = readSharedSnapshot(for: id) {
@@ -1414,7 +1427,7 @@ class KeyboardViewController: UIInputViewController {
         // Miss — no matching snapshot this poll cycle. Increment counter.
         consecutiveSnapshotMisses += 1
         FileLogger.shared.debug(.keyboard, "snapshot miss",
-                                payload: ["consecutive": consecutiveSnapshotMisses])
+                                payload: ["consecutive": consecutiveSnapshotMisses], session: .init(id: id))
 
         // Localhost fallback tier: after 1 consecutive app-group miss, poll the
         // container app's localhost /state endpoint. Local and instant — the same
@@ -1425,7 +1438,7 @@ class KeyboardViewController: UIInputViewController {
         // Darwin-driven refresh. Waiting one more cycle would miss the transient
         // `.recording` phase.
         if consecutiveSnapshotMisses >= SnapshotThresholds.localhostFallbackMisses {
-            switch await LocalhostClient.probeState() {
+            switch await LocalhostClient.probeState(sessionID: id) {
             case .payload(let httpPayload):
                 if httpPayload.id == pendingRequestId {
                     consecutiveSnapshotMisses = 0
@@ -1465,7 +1478,7 @@ class KeyboardViewController: UIInputViewController {
                           "id": String(id.uuidString.prefix(8)),
                           "group": SharedConfig.Defaults.appGroupId,
                           "containerAvailable": AppGroupResolver.shared.containerAvailable,
-                          "path": SharedConfig.snapshotFilePathDescription()])
+                          "path": SharedConfig.snapshotFilePathDescription()], session: .init(id: id))
             startServerPolling()
         }
     }
@@ -1485,7 +1498,7 @@ class KeyboardViewController: UIInputViewController {
             && (payload.status == .recording || payload.status == .transcribing) {
             FileLogger.shared.debug(.keyboard, "reject in-progress: completed retained",
                                     payload: ["id": String(payload.id.uuidString.prefix(8)),
-                                              "status": payload.status.rawValue])
+                                              "status": payload.status.rawValue], session: .init(id: payload.id))
             return
         }
         switch payload.status {
@@ -1504,7 +1517,7 @@ class KeyboardViewController: UIInputViewController {
             state = .idle
         case .recording, .transcribing:
             FileLogger.shared.info(.keyboard, "refreshFromSharedState — in-progress",
-                                   payload: ["status": payload.status.rawValue])
+                                   payload: ["status": payload.status.rawValue], session: .init(id: payload.id))
             updateRecordingInProgressUI(phase: payload.status.rawValue)
             scheduleWaitTimer(from: payload)
         }
@@ -1514,7 +1527,8 @@ class KeyboardViewController: UIInputViewController {
                                 payload: ["src": source,
                                           "status": payload.status.rawValue,
                                           "rev": payload.revision ?? 0,
-                                          "id": String(payload.id.uuidString.prefix(8))])
+                                          "id": String(payload.id.uuidString.prefix(8))],
+                                session: .init(id: payload.id))
     }
 
     private func discardLocallyCancelledSnapshot(_ payload: DictationPayload) -> Bool {
@@ -1524,7 +1538,7 @@ class KeyboardViewController: UIInputViewController {
             locallyCancelledSessionID = nil
         case .completed, .error, .transcribing, .recording:
             FileLogger.shared.warn(.keyboard, "ignored snapshot after local cancel",
-                                   payload: ["status": payload.status.rawValue])
+                                   payload: ["status": payload.status.rawValue], session: .init(id: payload.id))
         }
         return true
     }
@@ -1617,7 +1631,7 @@ class KeyboardViewController: UIInputViewController {
     private func handleTerminalResult(id: UUID, text: String?, errorMessage: String?, terminalAt: Date = Date()) {
         guard locallyCancelledSessionID != id.uuidString else {
             FileLogger.shared.warn(.keyboard, "ignored terminal result after local cancel",
-                                   payload: ["id": String(id.uuidString.prefix(8))])
+                                   payload: ["id": String(id.uuidString.prefix(8))], session: .init(id: id))
             return
         }
         if let text, !text.isEmpty {
@@ -1658,7 +1672,7 @@ class KeyboardViewController: UIInputViewController {
                 state = .error(errorMessage ?? "Transcription failed")
             } else {
                 FileLogger.shared.info(.keyboard, "follow-me terminal failure consumed",
-                                       payload: ["id": String(id.uuidString.prefix(8))])
+                                        payload: ["id": String(id.uuidString.prefix(8))], session: .init(id: id))
             }
         }
     }
@@ -1715,13 +1729,14 @@ class KeyboardViewController: UIInputViewController {
 
     private func reconcilePendingDictationOnReappear(id: UUID) async {
         guard pendingRequestId == id else { return }
-        FileLogger.shared.info(.keyboard, "recovery reappear", payload: ["id": String(id.uuidString.prefix(8))])
-        switch await LocalhostClient.probeState() {
+        FileLogger.shared.info(.keyboard, "recovery reappear", payload: ["id": String(id.uuidString.prefix(8))],
+                               session: .init(id: id))
+        switch await LocalhostClient.probeState(sessionID: id) {
         case .payload(let payload):
             guard pendingRequestId == id else { return }
             guard payload.id == id else {
                 FileLogger.shared.debug(.keyboard, "recovery mismatch", payload: ["id": String(id.uuidString.prefix(8))])
-                clearStalePendingDictation()
+                clearStalePendingDictation(id: id)
                 return
             }
             guard !discardLocallyCancelledSnapshot(payload) else { return }
@@ -1729,7 +1744,7 @@ class KeyboardViewController: UIInputViewController {
                 && (payload.status == .recording || payload.status == .transcribing) {
                 FileLogger.shared.debug(.keyboard, "reject in-progress: completed retained",
                                         payload: ["id": String(id.uuidString.prefix(8)),
-                                                  "status": payload.status.rawValue])
+                                                  "status": payload.status.rawValue], session: .init(id: id))
                 return
             }
             if let revision = payload.revision {
@@ -1748,7 +1763,7 @@ class KeyboardViewController: UIInputViewController {
                (snapshot.status == .recording || snapshot.status == .transcribing) {
                 FileLogger.shared.debug(.keyboard, "reject in-progress: completed retained",
                                         payload: ["id": String(id.uuidString.prefix(8)),
-                                                  "status": snapshot.status.rawValue])
+                                                  "status": snapshot.status.rawValue], session: .init(id: id))
                 return
             }
             if let snapshot,
@@ -1765,7 +1780,8 @@ class KeyboardViewController: UIInputViewController {
             dictationTargetDocId = nil
             stopDictationTransports()
             state = .idle
-            FileLogger.shared.info(.keyboard, "recovery no session -> idle", payload: ["id": String(id.uuidString.prefix(8))])
+            FileLogger.shared.info(.keyboard, "recovery no session -> idle", payload: ["id": String(id.uuidString.prefix(8))],
+                                   session: .init(id: id))
         case .malformed, .unreachable:
             checkForPendingDictation()
         }
@@ -1782,7 +1798,7 @@ class KeyboardViewController: UIInputViewController {
         let preservingCompletedResult = completedResultAwaitingFocus
             || completedResultAwaitingFocusID == id
         FileLogger.shared.info(.keyboard, "Resuming pending dictation",
-                               payload: ["pendingRequestId": id.uuidString])
+                               payload: ["pendingRequestId": id.uuidString], session: .init(id: id))
 
         // Read the snapshot to set the correct initial state instead of
         // defaulting to .waiting, which masks the recording phase. Uses the
@@ -1794,7 +1810,7 @@ class KeyboardViewController: UIInputViewController {
             guard !discardLocallyCancelledSnapshot(payload) else { return }
             FileLogger.shared.info(.keyboard, "checkForPendingDictation snapshot",
                                    payload: ["status": payload.status.rawValue,
-                                             "rev": payload.revision ?? 0])
+                                             "rev": payload.revision ?? 0], session: .init(id: id))
             switch payload.status {
             case .recording, .transcribing:
                 updateRecordingInProgressUI(phase: payload.status.rawValue)
@@ -1818,25 +1834,28 @@ class KeyboardViewController: UIInputViewController {
             }
         } else {
             if snapshotHasDifferentPendingID(from: id) {
-                clearStalePendingDictation()
+                clearStalePendingDictation(id: id)
                 return
             }
             FileLogger.shared.debug(.keyboard,
                 "checkForPendingDictation — no snapshot for id; defaulting to .waiting",
-                payload: ["priorState": String(describing: state)])
+                payload: ["priorState": String(describing: state)], session: .init(id: id))
             guard pendingRequestStart > 0 else {
-                FileLogger.shared.info(.keyboard, "recovery missing start -> timeout", payload: ["id": String(id.uuidString.prefix(8))])
+                FileLogger.shared.info(.keyboard, "recovery missing start -> timeout", payload: ["id": String(id.uuidString.prefix(8))],
+                                       session: .init(id: id))
                 handleTimeout()
                 return
             }
             let remaining = dictationWaitDeadline(for: id).timeIntervalSinceNow
             guard remaining > 0 else {
-                FileLogger.shared.info(.keyboard, "recovery deadline elapsed -> timeout", payload: ["id": String(id.uuidString.prefix(8))])
+                FileLogger.shared.info(.keyboard, "recovery deadline elapsed -> timeout", payload: ["id": String(id.uuidString.prefix(8))],
+                                       session: .init(id: id))
                 handleTimeout()
                 return
             }
             state = .waiting
-            FileLogger.shared.debug(.keyboard, "recovery waiting", payload: ["id": String(id.uuidString.prefix(8)), "remainingSec": Int(remaining)])
+            FileLogger.shared.debug(.keyboard, "recovery waiting", payload: ["id": String(id.uuidString.prefix(8)), "remainingSec": Int(remaining)],
+                                    session: .init(id: id))
         }
 
         // Re-register the state-changed Darwin observer (it was torn down in viewWillDisappear).
@@ -1885,8 +1904,9 @@ class KeyboardViewController: UIInputViewController {
         return fileSnapshot != nil || defaultsSnapshot != nil
     }
 
-    private func clearStalePendingDictation() {
-        FileLogger.shared.info(.keyboard, "recovery stale pending -> idle", payload: ["id": pendingRequestId.map { String($0.uuidString.prefix(8)) } ?? "nil"])
+    private func clearStalePendingDictation(id: UUID) {
+        FileLogger.shared.info(.keyboard, "recovery stale pending -> idle", payload: ["id": String(id.uuidString.prefix(8))],
+                               session: .init(id: id))
         pendingRequestId = nil
         dictationTargetDocId = nil
         stopDictationTransports()
@@ -2001,7 +2021,8 @@ class KeyboardViewController: UIInputViewController {
     private func cancelDictation() {
         stopDictationTransports()
         FileLogger.shared.debug(.keyboard, "Dictation cancelled by user",
-                                payload: ["pendingRequestId": pendingRequestId?.uuidString ?? "nil"])
+                                payload: ["pendingRequestId": pendingRequestId?.uuidString ?? "nil"],
+                                session: pendingRequestId.map { .init(id: $0) })
         pendingRequestId = nil
         dictationTargetDocId = nil
         state = .idle
@@ -2012,7 +2033,9 @@ class KeyboardViewController: UIInputViewController {
     /// happens here — the dots keep showing until the transcript lands.
     private func requestStop() {
         let sessionID = pendingRequestId
-        FileLogger.shared.info(.keyboard, "Mic: requesting stop via /stop", payload: ["id": sessionID.map { String($0.uuidString.prefix(8)) } ?? "nil"])
+        FileLogger.shared.info(.keyboard, "Mic: requesting stop via /stop",
+                               payload: ["id": sessionID.map { String($0.uuidString.prefix(8)) } ?? "nil"],
+                               session: sessionID.map { .init(id: $0) })
         guard !stopRequestInFlight else { return }
         stopRequestInFlight = true
         Task { @MainActor [weak self] in
@@ -2024,7 +2047,8 @@ class KeyboardViewController: UIInputViewController {
                 // A failed stop leaves the app's session status unknown. Keep
                 // tracking it so the next mic tap can probe and retry safely.
                 guard self.state == .recording || self.state == .waiting else { return }
-                FileLogger.shared.warn(.keyboard, "POST /stop failed — session may still be active")
+                FileLogger.shared.warn(.keyboard, "POST /stop failed — session may still be active",
+                                       session: sessionID.map { .init(id: $0) })
                 self.state = .error("Couldn't stop dictation. Tap the mic to check again.")
                 return
             }
@@ -2045,13 +2069,14 @@ class KeyboardViewController: UIInputViewController {
         locallyCancelledSessionID = sessionID.uuidString
         SharedConfig.setPendingDictationCancel(sessionID)
         cancelDictation()
-        FileLogger.shared.info(.keyboard, "Mic: requesting cancel via /cancel")
+        FileLogger.shared.info(.keyboard, "Mic: requesting cancel via /cancel", session: .init(id: sessionID))
         Task { @MainActor [weak self] in
             defer { self?.cancelRequestInFlight = false }
             let ok = await LocalhostClient.postCancel(sessionID: sessionID)
             guard let self = self else { return }
             guard ok else {
-                FileLogger.shared.warn(.keyboard, "POST /cancel failed — keyboard remains idle")
+                FileLogger.shared.warn(.keyboard, "POST /cancel failed — keyboard remains idle",
+                                       session: .init(id: sessionID))
                 return
             }
         }
@@ -2086,24 +2111,24 @@ class KeyboardViewController: UIInputViewController {
     /// Darwin observer and server polling can run concurrently on resume).
     private func insertDictationResult(text: String, id: UUID, terminalAt: Date) {
         FileLogger.shared.debug(.keyboard, "dictation stop footprint",
-            payload: ["footprint": MemoryMonitor.currentFootprint()])
+             payload: ["footprint": MemoryMonitor.currentFootprint()], session: .init(id: id))
 
         let totalElapsed = pendingRequestStart > 0
             ? (Date().timeIntervalSince1970 - pendingRequestStart) * 1000 : 0
         FileLogger.shared.debug(.keyboard, "insert elapsed",
-                                payload: ["total_elapsed_ms": totalElapsed])
+                                payload: ["total_elapsed_ms": totalElapsed], session: .init(id: id))
         FileLogger.shared.info(.keyboard, "insert", payload: [
-            "id": pendingRequestId?.uuidString ?? "nil",
+            "id": id.uuidString,
             "length": text.count,
             "total_elapsed_ms": totalElapsed
-        ])
+        ], session: .init(id: id))
 
         // Active emoji-search recovery: if the insertion target is the internal emoji
         // search field, redirect to the host app and exit search mode so the dictation
         // result reaches the intended text field.
         if inputTarget != .hostApp {
             FileLogger.shared.warn(.keyboard, "Dictation result arrived while inputTarget != .hostApp — recovering",
-                                   payload: ["inputTarget": String(describing: inputTarget)])
+                                   payload: ["inputTarget": String(describing: inputTarget)], session: .init(id: id))
             inputTarget = .hostApp
             keyboardView.emojiSearchOverlay.searchField.resignFirstResponder()
             if uiMode == .emojiSearch {
@@ -2128,7 +2153,8 @@ class KeyboardViewController: UIInputViewController {
         let target = dictationTargetDocId == nil || dictationTargetDocId == currentDocId ? "original" : "follow-me"
 
         FileLogger.shared.info(.keyboard, "insertDictationResult entry",
-                               payload: ["length": text.count, "preview": String(text.prefix(30))])
+                               payload: ["length": text.count, "preview": String(text.prefix(30))],
+                               session: .init(id: id))
         stopDictationTransports()
         pendingRequestId = nil
         dictationTargetDocId = nil
@@ -2144,9 +2170,11 @@ class KeyboardViewController: UIInputViewController {
         persistDeliveryState(id: id, timestamp: terminalAt, phase: .cleared)
         followMeAwaitingFocus = false
         FileLogger.shared.info(.keyboard, "Inserted dictation",
-                               payload: ["length": text.count, "preview": String(text.prefix(30))])
+                               payload: ["length": text.count, "preview": String(text.prefix(30))],
+                               session: .init(id: id))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            FileLogger.shared.debug(.keyboard, "Dictation insertion complete, resetting to idle")
+            FileLogger.shared.debug(.keyboard, "Dictation insertion complete, resetting to idle",
+                                    session: .init(id: id))
             self?.state = .idle
         }
     }
@@ -2187,7 +2215,7 @@ class KeyboardViewController: UIInputViewController {
             "ageSec": Int(Date().timeIntervalSince(payload.timestamp)),
             "windowSec": deliveryWindowSeconds,
             "pendingMatch": pendingRequestId == payload.id
-        ])
+        ], session: .init(id: payload.id))
         switch decision {
         case .deliver:
             if payload.status == .cancelled {
@@ -2210,14 +2238,17 @@ class KeyboardViewController: UIInputViewController {
             FileLogger.shared.info(.keyboard, "follow-me delivered", payload: [
                 "id": String(payload.id.uuidString.prefix(8)), "length": payload.text?.count ?? 0,
                 "age": age, "reason": reason, "target": target
-            ])
+            ], session: .init(id: payload.id))
         case .waitNoField:
             followMeAwaitingFocus = true
-            FileLogger.shared.debug(.keyboard, "follow-me waiting for focus", payload: ["id": String(payload.id.uuidString.prefix(8))])
+            FileLogger.shared.debug(.keyboard, "follow-me waiting for focus", payload: ["id": String(payload.id.uuidString.prefix(8))],
+                                    session: .init(id: payload.id))
         case .dropConsumed:
-            FileLogger.shared.debug(.keyboard, "follow-me duplicate consumed", payload: ["id": String(payload.id.uuidString.prefix(8))])
+            FileLogger.shared.debug(.keyboard, "follow-me duplicate consumed", payload: ["id": String(payload.id.uuidString.prefix(8))],
+                                    session: .init(id: payload.id))
         case .dropExpired:
-            FileLogger.shared.info(.keyboard, "follow-me expired", payload: ["id": String(payload.id.uuidString.prefix(8))])
+            FileLogger.shared.info(.keyboard, "follow-me expired", payload: ["id": String(payload.id.uuidString.prefix(8))],
+                                   session: .init(id: payload.id))
         }
     }
 
@@ -2263,13 +2294,15 @@ class KeyboardViewController: UIInputViewController {
         serverPollUnresponsiveCount += 1
 
         if serverPollUnresponsiveCount >= 120 {  // ~140s of unresponsive polls
-            FileLogger.shared.warn(.keyboard, "jobs recovery exhausted", payload: ["id": String(id.uuidString.prefix(8)), "poll": serverPollCount])
+            FileLogger.shared.warn(.keyboard, "jobs recovery exhausted", payload: ["id": String(id.uuidString.prefix(8)), "poll": serverPollCount],
+                                   session: .init(id: id))
             stopDictationTransports()
             serverPollWorkItem?.cancel()
             serverPollWorkItem = nil
             FileLogger.shared.warn(.keyboard, "Server polling timed out (120 unresponsive cycles)",
                                    payload: ["pendingRequestId": pendingRequestId?.uuidString ?? "nil",
-                                             "serverPollUnresponsiveCount": serverPollUnresponsiveCount])
+                                             "serverPollUnresponsiveCount": serverPollUnresponsiveCount],
+                                   session: .init(id: id))
             pendingRequestId = nil
             dictationTargetDocId = nil
             state = .error("Dictation timed out. Try again.")
@@ -2278,7 +2311,8 @@ class KeyboardViewController: UIInputViewController {
 
         // Whisper /jobs/{id} direct (source of truth).
         if serverPollCount == 1 || serverPollCount == 6 {
-            FileLogger.shared.debug(.keyboard, "jobs recovery poll tier", payload: ["id": String(id.uuidString.prefix(8)), "poll": serverPollCount])
+            FileLogger.shared.debug(.keyboard, "jobs recovery poll tier", payload: ["id": String(id.uuidString.prefix(8)), "poll": serverPollCount],
+                                    session: .init(id: id))
         }
         pollWhisperJobStatus(id: id)
 
@@ -2318,7 +2352,7 @@ class KeyboardViewController: UIInputViewController {
             "server": server,
             "jobId": id.uuidString.lowercased(),
             "source": payloadServer != nil ? "payload" : "fallback"
-        ])
+        ], session: .init(id: id))
 
         currentPollTask?.cancel()
         var request = URLRequest(url: url)
@@ -2338,14 +2372,15 @@ class KeyboardViewController: UIInputViewController {
                 if statusCode == 404 {
                     FileLogger.shared.debug(.network, "poll job: 404, retrying next cycle",
                                             payload: ["statusCode": statusCode,
-                                                      "jobId": id.uuidString.lowercased()])
+                                                      "jobId": id.uuidString.lowercased()],
+                                            session: .init(id: id))
                     return
                 }
 
                 if statusCode == 401 {
                     self.stopDictationTransports()
                     FileLogger.shared.error(.network, "poll job: server rejected API key",
-                                            payload: ["jobId": id.uuidString.lowercased()])
+                                            payload: ["jobId": id.uuidString.lowercased()], session: .init(id: id))
                     self.pendingRequestId = nil
                     self.dictationTargetDocId = nil
                     self.state = .error("Server rejected the API key. Update it in the Ritoras app.")
@@ -2361,20 +2396,22 @@ class KeyboardViewController: UIInputViewController {
                     FileLogger.shared.debug(.network, "poll job: network error, retrying next cycle",
                                             payload: ["statusCode": statusCode,
                                                       "error": error?.localizedDescription ?? "nil",
-                                                      "jobId": id.uuidString.lowercased()])
+                                                      "jobId": id.uuidString.lowercased()],
+                                            session: .init(id: id))
                     return
                 }
 
                 guard let data = data else {
                     FileLogger.shared.debug(.network, "poll job: empty response, retrying next cycle",
-                                            payload: ["jobId": id.uuidString.lowercased()])
+                                            payload: ["jobId": id.uuidString.lowercased()], session: .init(id: id))
                     return
                 }
 
                 guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     FileLogger.shared.debug(.network, "poll job: unparseable body, retrying next cycle",
                                             payload: ["jobId": id.uuidString.lowercased(),
-                                                      "bodyPreview": String(data: data, encoding: .utf8).map { String($0.prefix(100)) } ?? "?"])
+                                                      "bodyPreview": String(data: data, encoding: .utf8).map { String($0.prefix(100)) } ?? "?"],
+                                                      session: .init(id: id))
                     return
                 }
 
@@ -2388,31 +2425,34 @@ class KeyboardViewController: UIInputViewController {
                     "status": status,
                     "hasText": text != nil ? "yes" : "no",
                     "jobId": id.uuidString.lowercased()
-                ])
+                ], session: .init(id: id))
 
                 switch status {
                 case "ready":
                     guard self.pendingRequestId != nil else { return }
                     FileLogger.shared.info(.network, "poll job: status=ready",
                                            payload: ["id": String(id.uuidString.prefix(8)), "jobId": id.uuidString.lowercased(),
-                                                     "textLength": text?.count ?? 0])
+                                                     "textLength": text?.count ?? 0], session: .init(id: id))
                     self.handleTerminalResult(id: id, text: text, errorMessage: nil)
 
                 case "failed":
                     guard self.pendingRequestId != nil else { return }
                     FileLogger.shared.info(.network, "poll job: status=failed",
-                                           payload: ["id": String(id.uuidString.prefix(8)), "jobId": id.uuidString.lowercased()])
+                                           payload: ["id": String(id.uuidString.prefix(8)), "jobId": id.uuidString.lowercased()],
+                                           session: .init(id: id))
                     self.handleTerminalResult(id: id, text: nil, errorMessage: "Transcription failed.")
 
                 case "pending", "transcribing":
                     self.serverPollUnresponsiveCount = 0
                     FileLogger.shared.debug(.network, "poll job: still processing",
-                                            payload: ["status": status, "jobId": id.uuidString.lowercased()])
+                                            payload: ["status": status, "jobId": id.uuidString.lowercased()],
+                                            session: .init(id: id))
                     // Next poll cycle will retry
 
                 default:
                     FileLogger.shared.debug(.network, "poll job: unexpected status, retrying next cycle",
-                                            payload: ["status": status, "jobId": id.uuidString.lowercased()])
+                                            payload: ["status": status, "jobId": id.uuidString.lowercased()],
+                                            session: .init(id: id))
                 }
             }
         }
