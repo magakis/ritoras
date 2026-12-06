@@ -729,6 +729,12 @@ final class LogStore {
         guard code == SQLITE_OK, let stmt else {
             throw exportQueryError("session prepare", db: db, code: code)
         }
+        try bindQueryParams(params, to: stmt, db: db)
+        return try operation(stmt)
+    }
+
+    private func bindQueryParams(_ params: [QueryParam], to stmt: OpaquePointer,
+                                 db: OpaquePointer) throws {
         for (index, param) in params.enumerated() {
             let position = Int32(index + 1)
             let result: Int32
@@ -738,9 +744,8 @@ final class LogStore {
             case .text(let value): result = sqlite3_bind_text(stmt, position, value, -1, SQLITE_TRANSIENT)
             case .null: result = sqlite3_bind_null(stmt, position)
             }
-            guard result == SQLITE_OK else { throw exportQueryError("session bind", db: db, code: result) }
+            guard result == SQLITE_OK else { throw exportQueryError("query bind", db: db, code: result) }
         }
-        return try operation(stmt)
     }
 
     private func stepSessionWrite(_ db: OpaquePointer, _ sql: String, _ params: [QueryParam]) throws {
@@ -825,29 +830,8 @@ final class LogStore {
             sql += " AND id > ?"
             params.append(.int64(afterId))
         }
-        if let levels = levels, !levels.isEmpty {
-            let placeholders = levels.map { _ in "?" }.joined(separator: ",")
-            sql += " AND level IN (\(placeholders))"
-            for level in levels {
-                params.append(.int(Int32(Self.intFromLevel(level))))
-            }
-        }
-        if let components = components, !components.isEmpty {
-            let placeholders = components.map { _ in "?" }.joined(separator: ",")
-            sql += " AND component IN (\(placeholders))"
-            for comp in components {
-                params.append(.text(comp.rawValue))
-            }
-        }
-        if let sinceNs = sinceNs {
-            sql += " AND ts_ns >= ?"
-            params.append(.int64(sinceNs))
-        }
-        if let untilNs = untilNs {
-            sql += " AND ts_ns <= ?"
-            params.append(.int64(untilNs))
-        }
-        appendSearchFilters(search, sql: &sql, params: &params)
+        appendLogFilters(levels: levels, components: components, sinceNs: sinceNs, untilNs: untilNs,
+                         search: search, sql: &sql, params: &params)
 
         sql += ascending ? " ORDER BY id ASC LIMIT ?" : " ORDER BY id DESC LIMIT ?"
         params.append(.int(Int32(limit)))
@@ -991,20 +975,32 @@ final class LogStore {
         }
     }
 
+    /// Returns every retained line for this UUID in the inclusive timestamp range.
+    func exportRange(sessionID: UUID, sinceNs: Int64, untilNs: Int64,
+                     cancellation: LogQueryHandle? = nil) throws -> [LogLine] {
+        try withSessionDatabase(cancellation: cancellation) { _ in
+            try _exportRange(sinceNs: sinceNs, untilNs: untilNs, sessionID: sessionID,
+                             cancellation: cancellation)
+        }
+    }
+
     private func _exportRange(sinceNs: Int64,
                               untilNs: Int64,
+                              sessionID: UUID? = nil,
                               cancellation: LogQueryHandle?) throws -> [LogLine] {
         ensureOpen()
         guard let db = db else {
             throw LogStoreError.openFailed("SQLite database connection is unavailable")
         }
 
-        let sql = """
+        var sql = """
         SELECT id, ts_ns, level, component, message, payload_json, raw, \(sessionColumn)
         FROM log
         WHERE ts_ns >= ? AND ts_ns <= ?
-        ORDER BY ts_ns ASC, id ASC
         """
+        var params: [QueryParam] = [.int64(sinceNs), .int64(untilNs)]
+        appendSessionFilter(sessionID, sql: &sql, params: &params)
+        sql += " ORDER BY ts_ns ASC, id ASC"
         var stmt: OpaquePointer?
         let prepareCode = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard prepareCode == SQLITE_OK, let preparedStatement = stmt else {
@@ -1014,8 +1010,7 @@ final class LogStore {
         }
         defer { sqlite3_finalize(preparedStatement) }
 
-        try bindExportRange(sinceNs: sinceNs, untilNs: untilNs,
-                            to: preparedStatement, db: db)
+        try bindQueryParams(params, to: preparedStatement, db: db)
 
         let queryResult = withCancellationProgressHandler(
             db: db,
@@ -1167,20 +1162,9 @@ final class LogStore {
         params.append(.text(sessionID.uuidString))
     }
 
-    private func _count(levels: Set<LogLevel>? = nil,
-                        components: Set<LogComponent>? = nil,
-                        sinceNs: Int64? = nil,
-                        untilNs: Int64? = nil,
-                         search: String? = nil,
-                         sessionID: UUID? = nil,
-                        cancellation: LogQueryHandle? = nil) -> Int {
-        ensureOpen()
-        guard let db = db else { return 0 }
-
-        var sql = "SELECT COUNT(*) FROM log WHERE 1=1"
-        var params: [QueryParam] = []
-        appendSessionFilter(sessionID, sql: &sql, params: &params)
-
+    private func appendLogFilters(levels: Set<LogLevel>?, components: Set<LogComponent>?,
+                                  sinceNs: Int64?, untilNs: Int64?, search: String?,
+                                  sql: inout String, params: inout [QueryParam]) {
         if let levels = levels, !levels.isEmpty {
             let placeholders = levels.map { _ in "?" }.joined(separator: ",")
             sql += " AND level IN (\(placeholders))"
@@ -1204,6 +1188,23 @@ final class LogStore {
             params.append(.int64(untilNs))
         }
         appendSearchFilters(search, sql: &sql, params: &params)
+    }
+
+    private func _count(levels: Set<LogLevel>? = nil,
+                        components: Set<LogComponent>? = nil,
+                        sinceNs: Int64? = nil,
+                        untilNs: Int64? = nil,
+                        search: String? = nil,
+                        sessionID: UUID? = nil,
+                        cancellation: LogQueryHandle? = nil) -> Int {
+        ensureOpen()
+        guard let db = db else { return 0 }
+
+        var sql = "SELECT COUNT(*) FROM log WHERE 1=1"
+        var params: [QueryParam] = []
+        appendSessionFilter(sessionID, sql: &sql, params: &params)
+        appendLogFilters(levels: levels, components: components, sinceNs: sinceNs, untilNs: untilNs,
+                         search: search, sql: &sql, params: &params)
 
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else {
@@ -1260,9 +1261,23 @@ final class LogStore {
         }
     }
 
+    /// Returns the count and raw UTF-8 bytes for one UUID in the inclusive range.
+    func rangeCountAndRawBytes(
+        sessionID: UUID,
+        sinceNs: Int64,
+        untilNs: Int64,
+        cancellation: LogQueryHandle? = nil
+    ) throws -> (count: Int, estimatedBytes: Int64) {
+        try withSessionDatabase(cancellation: cancellation) { _ in
+            try _rangeCountAndRawBytes(sinceNs: sinceNs, untilNs: untilNs, sessionID: sessionID,
+                                       cancellation: cancellation)
+        }
+    }
+
     private func _rangeCountAndRawBytes(
         sinceNs: Int64,
         untilNs: Int64,
+        sessionID: UUID? = nil,
         cancellation: LogQueryHandle?
     ) throws -> (count: Int, estimatedBytes: Int64) {
         ensureOpen()
@@ -1270,11 +1285,13 @@ final class LogStore {
             throw LogStoreError.openFailed("SQLite database connection is unavailable")
         }
 
-        let sql = """
+        var sql = """
         SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(raw AS BLOB))), 0)
         FROM log
         WHERE ts_ns >= ? AND ts_ns <= ?
         """
+        var params: [QueryParam] = [.int64(sinceNs), .int64(untilNs)]
+        appendSessionFilter(sessionID, sql: &sql, params: &params)
         var stmt: OpaquePointer?
         let prepareCode = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard prepareCode == SQLITE_OK, let preparedStatement = stmt else {
@@ -1284,8 +1301,7 @@ final class LogStore {
         }
         defer { sqlite3_finalize(preparedStatement) }
 
-        try bindExportRange(sinceNs: sinceNs, untilNs: untilNs,
-                            to: preparedStatement, db: db)
+        try bindQueryParams(params, to: preparedStatement, db: db)
 
         let rowCode = withCancellationProgressHandler(
             db: db,
@@ -1316,20 +1332,6 @@ final class LogStore {
             throw exportQueryError("range count completion", db: db, code: completionCode)
         }
         return result
-    }
-
-    private func bindExportRange(sinceNs: Int64,
-                                 untilNs: Int64,
-                                 to stmt: OpaquePointer,
-                                 db: OpaquePointer) throws {
-        let lowerBoundCode = sqlite3_bind_int64(stmt, 1, sinceNs)
-        guard lowerBoundCode == SQLITE_OK else {
-            throw exportQueryError("range lower-bound bind", db: db, code: lowerBoundCode)
-        }
-        let upperBoundCode = sqlite3_bind_int64(stmt, 2, untilNs)
-        guard upperBoundCode == SQLITE_OK else {
-            throw exportQueryError("range upper-bound bind", db: db, code: upperBoundCode)
-        }
     }
 
     private func exportQueryError(_ operation: String,
@@ -1442,105 +1444,130 @@ final class LogStore {
     // MARK: - Delete
 
     /// Deletes rows matching the given filters. Returns the number of rows deleted.
-    /// Uses the same filter logic as `recent()` — pass the same parameters to target the "visible" set.
+    /// A nil selection is unrestricted; an empty selection or component set matches nothing.
     func deleteFiltered(levels: Set<LogLevel>? = nil,
                         components: Set<LogComponent>? = nil,
                         sinceNs: Int64? = nil,
                         untilNs: Int64? = nil,
                         search: String? = nil,
+                        selectedRowIDs: Set<Int64>? = nil,
                         cancellation: LogQueryHandle? = nil) throws -> Int {
         if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
             guard cancellation?.canRunQuery ?? true else { return 0 }
             return try _deleteFiltered(levels: levels, components: components,
                                        sinceNs: sinceNs, untilNs: untilNs, search: search,
+                                       selectedRowIDs: selectedRowIDs,
                                        cancellation: cancellation)
         } else {
             return try queue.sync {
                 guard cancellation?.canRunQuery ?? true else { return 0 }
                 return try self._deleteFiltered(levels: levels, components: components,
                                                 sinceNs: sinceNs, untilNs: untilNs, search: search,
+                                                selectedRowIDs: selectedRowIDs,
                                                 cancellation: cancellation)
             }
         }
     }
 
-    private func _deleteFiltered(levels: Set<LogLevel>? = nil,
-                                   components: Set<LogComponent>? = nil,
-                                   sinceNs: Int64? = nil,
-                                   untilNs: Int64? = nil,
-                                   search: String? = nil,
-                                   cancellation: LogQueryHandle? = nil) throws -> Int {
+    /// Deletes only rows in this UUID intersected with the supplied filters and selection.
+    /// With no filters or selection, deletes all log rows for the UUID, not its registry entry.
+    func deleteFiltered(sessionID: UUID, levels: Set<LogLevel>? = nil,
+                        components: Set<LogComponent>? = nil, sinceNs: Int64? = nil,
+                        untilNs: Int64? = nil, search: String? = nil,
+                        selectedRowIDs: Set<Int64>? = nil,
+                        cancellation: LogQueryHandle? = nil) throws -> Int {
+        try withSessionDatabase(cancellation: cancellation) { db in
+            try deleteFilteredRows(db: db, sessionID: sessionID, levels: levels, components: components,
+                                   sinceNs: sinceNs, untilNs: untilNs, search: search,
+                                   selectedRowIDs: selectedRowIDs, cancellation: cancellation)
+        }
+    }
+
+    private func _deleteFiltered(levels: Set<LogLevel>?, components: Set<LogComponent>?,
+                                 sinceNs: Int64?, untilNs: Int64?, search: String?,
+                                 selectedRowIDs: Set<Int64>?,
+                                 cancellation: LogQueryHandle?) throws -> Int {
         ensureOpen()
         guard let db = db else { return 0 }
+        return try deleteFilteredRows(db: db, sessionID: nil, levels: levels, components: components,
+                                      sinceNs: sinceNs, untilNs: untilNs, search: search,
+                                      selectedRowIDs: selectedRowIDs, cancellation: cancellation)
+    }
 
+    private func deleteFilteredRows(db: OpaquePointer, sessionID: UUID?, levels: Set<LogLevel>?,
+                                    components: Set<LogComponent>?, sinceNs: Int64?, untilNs: Int64?,
+                                    search: String?, selectedRowIDs: Set<Int64>?,
+                                    cancellation: LogQueryHandle?) throws -> Int {
+        guard components?.isEmpty != true, selectedRowIDs?.isEmpty != true else { return 0 }
         var sql = "DELETE FROM log WHERE 1=1"
         var params: [QueryParam] = []
+        appendSessionFilter(sessionID, sql: &sql, params: &params)
+        appendLogFilters(levels: levels, components: components, sinceNs: sinceNs, untilNs: untilNs,
+                         search: search, sql: &sql, params: &params)
+        return try deleteLogRows(db: db, sql: sql, params: params, selectedRowIDs: selectedRowIDs,
+                                 cancellation: cancellation)
+    }
 
-        if let levels = levels, !levels.isEmpty {
-            let placeholders = levels.map { _ in "?" }.joined(separator: ",")
-            sql += " AND level IN (\(placeholders))"
-            for level in levels {
-                params.append(.int(Int32(Self.intFromLevel(level))))
+    private func deleteLogRows(db: OpaquePointer, sql: String, params: [QueryParam],
+                               selectedRowIDs: Set<Int64>? = nil,
+                               cancellation: LogQueryHandle?) throws -> Int {
+        func deleteBatch(_ sql: String, _ params: [QueryParam]) throws -> Int {
+            guard cancellation?.canRunQuery ?? true else { throw LogStoreError.cancelled }
+            return try withSessionStatement(db, sql, params) { stmt in
+                let code = withCancellationProgressHandler(db: db, cancellation: cancellation) {
+                    sqlite3_step(stmt)
+                }
+                guard let code, cancellation?.isCancelled != true else { throw LogStoreError.cancelled }
+                guard code == SQLITE_DONE else { throw exportQueryError("delete step", db: db, code: code) }
+                return Int(sqlite3_changes(db))
             }
-        }
-        if let components = components, !components.isEmpty {
-            let placeholders = components.map { _ in "?" }.joined(separator: ",")
-            sql += " AND component IN (\(placeholders))"
-            for comp in components {
-                params.append(.text(comp.rawValue))
-            }
-        }
-        if let sinceNs = sinceNs {
-            sql += " AND ts_ns >= ?"
-            params.append(.int64(sinceNs))
-        }
-        if let untilNs = untilNs {
-            sql += " AND ts_ns <= ?"
-            params.append(.int64(untilNs))
-        }
-        appendSearchFilters(search, sql: &sql, params: &params)
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else {
-            recordDiagnostic("deleteFiltered prepare failed: \(String(cString: sqlite3_errmsg(db)))")
-            throw LogStoreError.executeFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        for (i, param) in params.enumerated() {
-            let idx = Int32(i + 1)
-            switch param {
-            case .int(let val):
-                sqlite3_bind_int(stmt, idx, val)
-            case .int64(let val):
-                sqlite3_bind_int64(stmt, idx, val)
-            case .text(let val):
-                let ns = val as NSString
-                sqlite3_bind_text(stmt, idx, ns.utf8String, -1, SQLITE_TRANSIENT)
-            case .null:
-                sqlite3_bind_null(stmt, idx)
-            }
-        }
-
-        guard let stepCode = withCancellationProgressHandler(
-            db: db,
-            cancellation: cancellation,
-            operation: { sqlite3_step(stmt) }
-        ), stepCode == SQLITE_DONE else {
-            if cancellation?.isCancelled == true { throw LogStoreError.cancelled }
-            recordDiagnostic("deleteFiltered step failed: \(String(cString: sqlite3_errmsg(db)))")
-            throw LogStoreError.executeFailed(String(cString: sqlite3_errmsg(db)))
         }
 
         guard cancellation?.canRunQuery ?? true else { throw LogStoreError.cancelled }
-        let count = Int(sqlite3_changes(db))
+        guard exec("BEGIN IMMEDIATE", recoverOnCorruption: false) else {
+            throw exportQueryError("delete begin", db: db, code: sqlite3_errcode(db))
+        }
+        defer {
+            if sqlite3_get_autocommit(db) == 0 { exec("ROLLBACK", recoverOnCorruption: false) }
+        }
+        var count = 0
+        if let selectedRowIDs {
+            let batchSize = 256
+            var selection = selectedRowIDs.makeIterator()
+            // Keep every selection batch in one transaction so failure cannot leave a partial deletion.
+            while true {
+                var ids: [QueryParam] = []
+                while ids.count < batchSize, let id = selection.next() {
+                    ids.append(.int64(id))
+                }
+                guard !ids.isEmpty else { break }
+                let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+                count += try deleteBatch(sql + " AND id IN (\(placeholders))", params + ids)
+            }
+        } else {
+            count = try deleteBatch(sql, params)
+        }
+        guard cancellation?.canRunQuery ?? true else { throw LogStoreError.cancelled }
+        guard exec("COMMIT", recoverOnCorruption: false) else {
+            throw exportQueryError("delete commit", db: db, code: sqlite3_errcode(db))
+        }
         _ = withCancellationProgressHandler(
             db: db,
             cancellation: cancellation,
-            operation: { exec("PRAGMA wal_checkpoint(PASSIVE);") }
+            operation: { exec("PRAGMA wal_checkpoint(PASSIVE);", recoverOnCorruption: false) }
         )
-        guard cancellation?.canRunQuery ?? true else { throw LogStoreError.cancelled }
         return count
+    }
+
+    /// Deletes only rows for this UUID strictly older than the cutoff.
+    func deleteOlderThan(sessionID: UUID, tsNs: Int64,
+                         cancellation: LogQueryHandle? = nil) throws -> Int {
+        try withSessionDatabase(cancellation: cancellation) { db in
+            var sql = "DELETE FROM log WHERE ts_ns < ?"
+            var params: [QueryParam] = [.int64(tsNs)]
+            appendSessionFilter(sessionID, sql: &sql, params: &params)
+            return try deleteLogRows(db: db, sql: sql, params: params, cancellation: cancellation)
+        }
     }
 
     /// Deletes rows with ts_ns older than the given cutoff. Returns count deleted.
