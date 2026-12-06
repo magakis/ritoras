@@ -134,6 +134,12 @@ final class FileLogger {
     // ── Serial queue & formatter ────────────────────────────────────
 
     private let queue = DispatchQueue(label: "ritoras.filelogger", qos: .utility)
+    private typealias StoreEntry = (LogLevel, LogComponent, String, [String: Any]?, String)
+    private static let pendingLogLimit = 200
+    // Both are confined to queue, which also serializes flushes with durable writes.
+    private var pendingLogs: [StoreEntry] = []
+    private var pendingLogFlush: DispatchWorkItem?
+
     private let dateFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -189,19 +195,19 @@ final class FileLogger {
 
         let line = jsonString + "\n"
 
-        // Container app writes to LogStore ONLY. Routine entries, including
-        // warn/error, are asynchronous; crash-critical entries opt into the
-        // synchronous insert/commit path through logDurable.
+        // Container app writes to LogStore ONLY. Routine entries share a transaction
+        // per one-second window or full buffer. Crash-critical writes drain the
+        // buffer before committing synchronously through logDurable.
         // Keyboard extension writes flat-file ONLY.
         // DB stores originals unscrubbed. Scrubbing happens at export (copy/share)
         // in DebugLogView, controlled by the scrubPII toggle.
         if !Self.isKeyboardExtension {
-            if durable {
-                LogStore.shared.insert(level, component, message, payload: payload, raw: jsonString)
-            } else {
-                // Keep LogStore work off the caller, including network paths.
-                DispatchQueue.global(qos: .utility).async {
+            withLogQueue {
+                if durable {
+                    flushPendingLogsOnQueue()
                     LogStore.shared.insert(level, component, message, payload: payload, raw: jsonString)
+                } else {
+                    bufferLogOnQueue((level, component, message, payload, jsonString))
                 }
             }
         } else {
@@ -237,13 +243,50 @@ final class FileLogger {
         Self.broadcast?(level, component, message, payload)
     }
 
+    private func withLogQueue(_ work: () -> Void) {
+        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+            work()
+        } else {
+            queue.sync(execute: work)
+        }
+    }
+
+    private func bufferLogOnQueue(_ entry: StoreEntry) {
+        pendingLogs.append(entry)
+        if pendingLogs.count >= Self.pendingLogLimit {
+            // Apply backpressure at the cap instead of queueing more payloads or dropping rows.
+            flushPendingLogsOnQueue()
+        } else if pendingLogs.count == 1 {
+            let flush = DispatchWorkItem { [weak self] in
+                self?.flushPendingLogsOnQueue()
+            }
+            pendingLogFlush = flush
+            queue.asyncAfter(deadline: .now() + 1.0, execute: flush)
+        }
+    }
+
+    private func flushPendingLogsOnQueue() {
+        pendingLogFlush?.cancel()
+        pendingLogFlush = nil
+        guard !pendingLogs.isEmpty else { return }
+        let batch = pendingLogs
+        pendingLogs.removeAll()
+        LogStore.shared.insertBatch(batch)
+    }
+
+    /// Commits the container app's buffered log entries before returning.
+    public static func flushPendingLogs() {
+        guard !isKeyboardExtension else { return }
+        shared.withLogQueue { shared.flushPendingLogsOnQueue() }
+    }
+
     /// Batch-logs multiple entries in a single database transaction.
     /// Used by LocalhostServer.handlePostLogs to avoid per-entry transaction overhead.
     /// Only writes in the container app (keyboard uses flat-file writes).
     func logBatch(_ entries: [(LogLevel, LogComponent, String, [String: Any]?)]) {
         guard !Self.isKeyboardExtension else { return }
 
-        var batch: [(LogLevel, LogComponent, String, [String: Any]?, String)] = []
+        var batch: [StoreEntry] = []
 
         for (level, component, message, payload) in entries {
             if level == .debug, !verboseLoggingEnabled { continue }
@@ -304,7 +347,10 @@ final class FileLogger {
                 }
             }
         } else {
-            try? LogStore.shared.clear()
+            shared.withLogQueue {
+                shared.flushPendingLogsOnQueue()
+                try? LogStore.shared.clear()
+            }
         }
     }
 
@@ -319,6 +365,7 @@ final class FileLogger {
         if Self.isKeyboardExtension {
             return shared.resolvedURL
         } else {
+            flushPendingLogs()
             return LogStore.databaseURL
         }
     }
