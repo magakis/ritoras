@@ -71,8 +71,10 @@ final class LogStore {
     private var didApplyProtectionToWalShm = false
     /// Enabled by the post-migration launch pass so imports are never pruned mid-migration.
     private var automaticRotationChecksEnabled = false
-    /// One check per 10,000 inserted rows limits retention lag to one-tenth of the cap
-    /// without running a row count for every log entry.
+    private static let retainedRowCount: Int64 = 100_000
+    private static let rotationThreshold: Int64 = 110_000
+    /// An exact count handles gaps left by filtered deletes, and is only needed
+    /// at launch and after each 10,000 committed inserts.
     private static let rotationCheckInterval = 10_000
     private var insertsSinceRotationCheck = 0
 
@@ -1090,24 +1092,24 @@ final class LogStore {
         ensureOpen()
         guard let db = db else { return }
 
-        // Count rows
         var countStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM log", -1, &countStmt, nil) == SQLITE_OK,
-              let countStmt = countStmt else {
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM log", -1, &countStmt, nil) == SQLITE_OK else {
             recordDiagnostic("rotate count failed: \(String(cString: sqlite3_errmsg(db)))")
             return
         }
-        defer { sqlite3_finalize(countStmt) }
-
-        guard sqlite3_step(countStmt) == SQLITE_ROW else { return }
+        guard sqlite3_step(countStmt) == SQLITE_ROW else {
+            recordDiagnostic("rotate count step failed: \(String(cString: sqlite3_errmsg(db)))")
+            sqlite3_finalize(countStmt)
+            return
+        }
         let rowCount = sqlite3_column_int64(countStmt, 0)
+        sqlite3_finalize(countStmt)
 
-        guard rowCount > 100_000 else { return }
+        guard rowCount > Self.rotationThreshold else { return }
 
-        // Delete oldest rows beyond the 100,000 most recent
         let deleteSQL = """
         DELETE FROM log WHERE id <= (
-            SELECT id FROM log ORDER BY id DESC LIMIT 1 OFFSET 100000
+            SELECT id FROM log ORDER BY id DESC LIMIT 1 OFFSET \(Self.retainedRowCount)
         )
         """
         guard exec(deleteSQL) else { return }

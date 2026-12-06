@@ -449,9 +449,9 @@ Key properties:
 - **Plain-text search** — each whitespace-separated term must appear as a
   literal substring somewhere in the stored JSON line, including the message
   and payload. ASCII matching is case-insensitive.
-- **100,000-row retention** — `rotateIfNeeded()` prunes the oldest rows when
-  the table exceeds 100,000 entries. A passive WAL checkpoint runs after
-  pruning.
+- **Chunked retention** — at launch after import and every 10,000 committed
+  inserts, the store checks its row count. If it exceeds 110,000, it keeps the
+  newest 100,000 rows and runs a passive WAL checkpoint.
 - **Update hook** — every INSERT/UPDATE/DELETE posts a `.logStoreDidChange`
   notification on the main queue. `DebugLogView` observes this to refresh
   automatically.
