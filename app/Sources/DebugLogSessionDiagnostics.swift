@@ -40,7 +40,7 @@ struct DebugLogQueryScope {
 
 func debugLogSessionError(_ error: Error) -> String {
     if let storeError = error as? LogStoreError, case .sessionsUnavailable = storeError {
-        return "Session diagnostics are unavailable. All logs is still available."
+        return "Session logs are unavailable. All logs is still available."
     }
     return "Could not load session logs. Try again."
 }
@@ -64,8 +64,21 @@ extension LogStore.Session {
     }
 }
 
+private typealias ArtifactStore = DictationDiagnosticsAudioStore
+
+private extension ArtifactStore.LatestMetadata {
+    var sessionHeader: LogStore.Session {
+        let start = Int64(startedAt.timeIntervalSince1970 * 1e9)
+        let end = Int64(endedAt.timeIntervalSince1970 * 1e9)
+        return LogStore.Session(id: id, kind: .dictation, startedNs: start, endedNs: end,
+                                outcome: outcome == .transcribed ? "completed" : "transcription_error",
+                                latestActivityNs: end)
+    }
+}
+
 struct DebugLogSessionPicker: View {
     let selectedID: UUID?
+    let scrubPII: Bool
     let select: (LogStore.Session?) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -73,6 +86,11 @@ struct DebugLogSessionPicker: View {
     @State private var appearances: [LogStore.Session] = []
     @State private var isLoading = true
     @State private var loadError: String?
+    @State private var latest: SessionBundle.Target?
+    @State private var exportHandle: LogQueryHandle?
+    @State private var archive: SessionBundle.Archive?
+    @State private var isActivityPresented = false
+    @State private var exportError: SessionBundle.ExportFailure?
 
     var body: some View {
         NavigationStack {
@@ -81,14 +99,14 @@ struct DebugLogSessionPicker: View {
                     .accessibilityValue(selectedID == nil ? "Selected" : "")
                 if isLoading {
                     ProgressView("Loading sessions")
-                } else if let loadError {
-                    Text(loadError)
                 } else {
-                    if let last = dictations.first {
-                        Button { choose(last) } label: {
-                            choiceLabel("Last dictation", session: last, subtitle: last.displayTitle)
+                    if let loadError { Text(loadError) }
+                    if exportHandle != nil {
+                        HStack {
+                            ProgressView("Preparing dictation ZIP")
+                            Spacer()
+                            Button("Cancel export", action: cancelExport).buttonStyle(.borderless)
                         }
-                        .accessibilityValue(selectedID == last.id ? "Selected" : "")
                     }
                     sessionSection("Dictations", sessions: dictations)
                     sessionSection("Keyboard appearances", sessions: appearances)
@@ -99,6 +117,25 @@ struct DebugLogSessionPicker: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
         .task { await loadSessions() }
+        .sheet(isPresented: $isActivityPresented, onDismiss: discardArchive) {
+            if let archive { ActivityShareSheet(items: [archive.url]) }
+        }
+        .alert("Dictation Export Failed", isPresented: Binding(
+            get: { exportError != nil }, set: { if !$0 { exportError = nil } }
+        ), presenting: exportError) { failure in
+            if failure == .snapshotChanged {
+                Button("Refresh Dictations") { Task { await loadSessions() } }
+            } else {
+                Button("Retry") { if let latest { prepareBundle(latest) } }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { failure in
+            Text(failure.message)
+        }
+        .onDisappear {
+            cancelExport()
+            if !isActivityPresented { discardArchive() }
+        }
     }
 
     private func sessionSection(_ title: String, sessions: [LogStore.Session]) -> some View {
@@ -107,10 +144,26 @@ struct DebugLogSessionPicker: View {
                 Text("No recorded starts").foregroundColor(.secondary)
             }
             ForEach(sessions) { session in
-                Button { choose(session) } label: {
-                    choiceLabel(session.displayTitle, session: session, subtitle: session.displayOutcome)
+                HStack {
+                    let target = latest.flatMap { $0.session.id == session.id ? $0 : nil }
+                    Button { choose(session) } label: {
+                        choiceLabel(session.displayTitle, session: session,
+                                    subtitle: target == nil ? session.displayOutcome
+                                        : "\(session.displayOutcome) · Last dictation")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityValue(selectedID == session.id ? "Selected" : "")
+                    if let target {
+                        Button { prepareBundle(target) } label: {
+                            Image(systemName: "archivebox")
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Export everything for last dictation")
+                        .accessibilityHint("Includes available audio and diagnostic data. Text scrubbing is best-effort and does not anonymize the recording.")
+                        .disabled(exportHandle != nil || archive != nil)
+                    }
                 }
-                .accessibilityValue(selectedID == session.id ? "Selected" : "")
             }
         }
     }
@@ -132,12 +185,26 @@ struct DebugLogSessionPicker: View {
     }
 
     private func choose(_ session: LogStore.Session?) {
+        cancelExport()
         select(session)
         dismiss()
     }
 
     private func loadSessions() async {
+        isLoading = true
+        loadError = nil
+        latest = nil
+        let metadata: ArtifactStore.LatestMetadata?
+        do {
+            metadata = try await ArtifactStore.shared.latestMetadata()
+        } catch {
+            metadata = nil
+            loadError = "Could not read the last dictation. Reopen this picker to retry."
+        }
+        guard !Task.isCancelled else { return }
         let handle = makeDebugLogQueryHandle()
+        dictations = []
+        appearances = []
         do {
             let result = try await withTaskCancellationHandler {
                 try await Task.detached(priority: .userInitiated) {
@@ -155,83 +222,23 @@ struct DebugLogSessionPicker: View {
             guard !Task.isCancelled else { return }
             loadError = debugLogSessionError(error)
         }
+        if let metadata {
+            let header = metadata.sessionHeader
+            dictations.removeAll { $0.id == header.id }
+            let index = dictations.firstIndex { $0.startedNs < header.startedNs } ?? dictations.endIndex
+            dictations.insert(header, at: index)
+            latest = SessionBundle.Target(session: header, generation: metadata.generation)
+        } else if loadError == nil, let legacy = dictations
+            .filter({ $0.outcome == "completed" && $0.completeIntervalNs != nil })
+            .max(by: { ($0.startedNs, $0.id.uuidString) < ($1.startedNs, $1.id.uuidString) }) {
+            latest = SessionBundle.Target(session: legacy, generation: nil)
+        }
         isLoading = false
     }
-}
 
-struct DebugLogSessionShare: View {
-    let session: LogStore.Session
-    let viewModel: DictationViewModel
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var options = SessionBundle.Options()
-    @State private var exportHandle: LogQueryHandle?
-    @State private var archive: SessionBundle.Archive?
-    @State private var isActivityPresented = false
-    @State private var errorMessage: String?
-    @AccessibilityFocusState private var isStatusFocused: Bool
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Session") {
-                    Text(session.displayTitle)
-                    Text(session.displayOutcome)
-                    Text("The bundle includes all retained logs for this UUID, not just the logs on screen.")
-                    Text(SessionBundle.coverageNotice)
-                }
-                Section("Sensitive contents") {
-                    Toggle("Scrub logs", isOn: $options.scrubLogs)
-                    Text("Scrubbing removes known patterns but may miss private information. Review before sharing.")
-                    if session.kind == .dictation {
-                        Toggle("Include retained audio", isOn: $options.audio)
-                        Text("Audio may contain your voice, other people, and background sounds.")
-                    }
-                    Toggle("Include raw trace and telemetry", isOn: $options.rawArtifacts)
-                    Text("Raw artifacts may contain typing activity, dictation details, or private metadata.")
-                    if session.completeIntervalNs != nil {
-                        Toggle("Include overlapping MetricKit reports", isOn: $options.metricKit)
-                        Text("\(SessionBundle.overlapLabel). Raw reports may contain device and crash details.")
-                    }
-                }
-                .disabled(exportHandle != nil)
-                Section {
-                    if exportHandle != nil {
-                        ProgressView("Preparing session bundle")
-                            .accessibilityFocused($isStatusFocused)
-                            .onAppear { isStatusFocused = true }
-                    } else {
-                        Button("Prepare bundle to share", action: prepareBundle)
-                        if let errorMessage {
-                            Text(errorMessage)
-                                .foregroundColor(.secondary)
-                                .accessibilityFocused($isStatusFocused)
-                                .onAppear { isStatusFocused = true }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Share session bundle")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
-        }
-        .sheet(isPresented: $isActivityPresented, onDismiss: finishSharing) {
-            if let archive {
-                ActivityShareSheet(items: [archive.url])
-            }
-        }
-        .onDisappear {
-            exportHandle?.cancel()
-            exportHandle = nil
-            if !isActivityPresented {
-                discardArchive()
-            }
-        }
-    }
-
-    private func finishSharing() {
-        discardArchive()
-        dismiss()
+    private func cancelExport() {
+        exportHandle?.cancel()
+        exportHandle = nil
     }
 
     private func discardArchive() {
@@ -241,25 +248,17 @@ struct DebugLogSessionShare: View {
         archive = nil
     }
 
-    private func prepareBundle() {
+    private func prepareBundle(_ target: SessionBundle.Target) {
         guard exportHandle == nil, archive == nil else { return }
         let handle = makeDebugLogQueryHandle()
-        let request = options
-        let selected = session
+        let scrub = scrubPII
         exportHandle = handle
-        errorMessage = nil
+        exportError = nil
         Task { @MainActor in
-            let needsAttachments = selected.kind == .dictation && (request.audio || request.rawArtifacts)
-            let attachments = needsAttachments ? await viewModel.diagnosticsAttachments(for: selected.id) : []
-            guard exportHandle === handle, !handle.isCancelled else {
-                handle.finish()
-                return
-            }
             do {
-                let prepared = try await Task.detached(priority: .userInitiated) {
+                let prepared = try await Task.detached(priority: .utility) {
                     defer { handle.finish() }
-                    return try SessionBundle.build(session: selected, options: request,
-                                                   attachments: attachments, cancellation: handle)
+                    return try await SessionBundle.build(target: target, scrub: scrub, cancellation: handle)
                 }.value
                 guard exportHandle === handle, !handle.isCancelled else {
                     SessionBundle.discard(prepared)
@@ -271,7 +270,7 @@ struct DebugLogSessionShare: View {
             } catch {
                 guard exportHandle === handle else { return }
                 exportHandle = nil
-                errorMessage = "Could not prepare the session bundle. Try again."
+                exportError = error as? SessionBundle.ExportFailure ?? .preparationFailed
             }
         }
     }
@@ -284,11 +283,21 @@ enum SessionBundle {
     private static let workspacePrefix = "ritoras-session-bundle-"
     private static let runID = UUID().uuidString
 
-    struct Options: Sendable, Encodable {
-        var scrubLogs = true
-        var audio = false
-        var rawArtifacts = false
-        var metricKit = false
+    struct Target {
+        let session: LogStore.Session
+        let generation: UUID?
+    }
+
+    enum ExportFailure: Error {
+        case snapshotChanged
+        case preparationFailed
+
+        var message: String {
+            switch self {
+            case .snapshotChanged: return "The last dictation changed. Refresh and choose the export action again."
+            case .preparationFailed: return "Could not prepare the dictation ZIP. Try again."
+            }
+        }
     }
 
     struct Archive: Sendable {
@@ -296,7 +305,7 @@ enum SessionBundle {
     }
 
     private struct Part: Encodable {
-        enum Status: String, Encodable { case included, unavailable, omitted, failed }
+        enum Status: String, Encodable { case included, unavailable, failed }
 
         let name: String
         let status: Status
@@ -312,14 +321,14 @@ enum SessionBundle {
     }
 
     private struct Manifest: Encodable {
-        let version = 1
+        let version = 2
         let sessionID: UUID
-        let kind: String
+        let mode: String?
         let startedNs: Int64
         let endedNs: Int64?
         let outcome: String?
         let coverage: String
-        let options: Options
+        let scrubPII: Bool
         let parts: [Part]
     }
 
@@ -360,47 +369,40 @@ enum SessionBundle {
         }
     }
 
-    static func build(session: LogStore.Session, options: Options,
-                      attachments: [DictationDiagnosticsAttachment],
-                      cancellation: LogQueryHandle) throws -> Archive {
+    static func build(target: Target, scrub: Bool, cancellation: LogQueryHandle) async throws -> Archive {
+        let session = target.session
         let files = FileManager.default
         let workspace = files.temporaryDirectory.appendingPathComponent(
             "\(workspacePrefix)\(runID)-\(UUID().uuidString)", isDirectory: true)
         let staging = workspace.appendingPathComponent("staging", isDirectory: true)
-        let contents = staging.appendingPathComponent("Session diagnostics", isDirectory: true)
-        let archive = Archive(url: workspace.appendingPathComponent("Ritoras session diagnostics.zip"))
+        let contents = staging.appendingPathComponent("Dictation diagnostics", isDirectory: true)
+        let archive = Archive(url: workspace.appendingPathComponent("Ritoras dictation diagnostics.zip"))
         var keepArchive = false
         defer { if !keepArchive { removeTemporaryItem(workspace) } }
         try checkCancellation(cancellation)
-        try files.createDirectory(at: contents, withIntermediateDirectories: true,
+        try files.createDirectory(at: workspace, withIntermediateDirectories: false,
                                   attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+        try files.createDirectory(at: contents, withIntermediateDirectories: true)
 
-        var parts = [try stageLogs(sessionID: session.id, scrub: options.scrubLogs,
-                                   staging: staging, contents: contents, cancellation: cancellation)]
+        let artifacts = try await stageArtifacts(target: target, scrub: scrub, staging: staging,
+                                                 contents: contents, cancellation: cancellation)
+        var parts = artifacts.parts
+        parts.append(try stageLogs(sessionID: session.id, scrub: scrub,
+                                   staging: staging, contents: contents, cancellation: cancellation))
         try checkCancellation(cancellation)
-        parts.append(stageTrace(session: session, include: options.rawArtifacts, contents: contents))
+        parts.append(stageTrace(id: session.id, scrub: scrub, contents: contents, cancellation: cancellation))
         try checkCancellation(cancellation)
-        if session.kind == .dictation {
-            parts.append(stageAttachment(.audio, include: options.audio,
-                                         attachments: attachments, staging: staging, contents: contents))
-            try checkCancellation(cancellation)
-            parts.append(stageAttachment(.vadTelemetry, include: options.rawArtifacts,
-                                         attachments: attachments, staging: staging, contents: contents))
-        }
-        try checkCancellation(cancellation)
-        if let interval = session.completeIntervalNs {
-            parts.append(stageMetricKit(interval: interval, include: options.metricKit, contents: contents))
-        }
-        let manifest = Manifest(sessionID: session.id, kind: session.kind.rawValue,
+        parts.append(stageMetricKit(interval: session.completeIntervalNs, scrub: scrub, contents: contents))
+        let manifest = Manifest(sessionID: session.id, mode: artifacts.mode?.rawValue,
                                 startedNs: session.startedNs, endedNs: session.endedNs,
                                 outcome: session.outcome ?? (session.endedNs == nil ? "No end recorded" : nil),
-                                coverage: coverageNotice, options: options, parts: parts)
+                                coverage: coverageNotice, scrubPII: scrub, parts: parts)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(manifest).write(to: contents.appendingPathComponent("manifest.json"), options: .atomic)
 
         try checkCancellation(cancellation)
-        try DiagnosticsZip.write(directory: contents, to: archive.url)
+        try DiagnosticsZip.write(directory: contents, to: archive.url, cancellation: cancellation)
         try checkCancellation(cancellation)
         // Do not keep unscrubbed staging data while the share sheet is open.
         try files.removeItem(at: staging)
@@ -408,8 +410,8 @@ enum SessionBundle {
         return archive
     }
 
-    private static func checkCancellation(_ handle: LogQueryHandle) throws {
-        if handle.isCancelled { throw LogStoreError.cancelled }
+    fileprivate static func checkCancellation(_ handle: LogQueryHandle?) throws {
+        if handle?.isCancelled == true { throw LogStoreError.cancelled }
     }
 
     private static func stageLogs(sessionID: UUID, scrub: Bool, staging: URL, contents: URL,
@@ -418,30 +420,22 @@ enum SessionBundle {
         // Keep partial files outside the directory that will be zipped.
         let destination = staging.appendingPathComponent(file)
         let snapshot = scrub ? staging.appendingPathComponent("raw.ndjson") : destination
-        do {
-            let count = try LogStore.shared.exportSession(sessionID: sessionID, to: snapshot,
-                                                          cancellation: cancellation)
-            guard count > 0 else {
-                try FileManager.default.removeItem(at: snapshot)
-                return Part("Logs", .unavailable, "No retained rows for this UUID.")
-            }
-            if scrub {
-                try writeScrubbedLogs(from: snapshot, to: destination, cancellation: cancellation)
-            }
-            try FileManager.default.moveItem(at: destination, to: contents.appendingPathComponent(file))
-            let detail = scrub ? "Scrubbed retained rows: \(count)." : "Unscrubbed retained rows: \(count)."
-            return Part("Logs", .included, detail, file: file)
-        } catch LogStoreError.sessionsUnavailable {
-            return Part("Logs", .unavailable, "Session log storage is unavailable.")
-        } catch {
-            try checkCancellation(cancellation)
-            removeTemporaryItem(destination)
-            return Part("Logs", .failed, "Could not export or scrub the retained session rows.")
+        let count = try LogStore.shared.exportSession(sessionID: sessionID, to: snapshot,
+                                                      cancellation: cancellation)
+        guard count > 0 else {
+            try FileManager.default.removeItem(at: snapshot)
+            return Part("Logs", .unavailable, "No retained rows for this UUID.")
         }
+        if scrub {
+            try writeScrubbedLines(from: snapshot, to: destination, structured: false, cancellation: cancellation)
+            try FileManager.default.removeItem(at: snapshot)
+        }
+        try FileManager.default.moveItem(at: destination, to: contents.appendingPathComponent(file))
+        return Part("Logs", .included, "Retained rows: \(count).", file: file)
     }
 
-    private static func writeScrubbedLogs(from source: URL, to destination: URL,
-                                          cancellation: LogQueryHandle) throws {
+    private static func writeScrubbedLines(from source: URL, to destination: URL, structured: Bool,
+                                           cancellation: LogQueryHandle) throws {
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
         guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
@@ -456,83 +450,180 @@ enum SessionBundle {
             pending.append(block)
             var start = pending.startIndex
             for end in pending.indices where pending[end] == 0x0A {
-                guard let line = String(bytes: pending[start..<end], encoding: .utf8) else {
-                    throw CocoaError(.fileReadInapplicableStringEncoding)
-                }
-                try output.write(contentsOf: Data((LogScrubber.scrub(line) + "\n").utf8))
+                try checkCancellation(cancellation)
+                try writeScrubbedLine(Data(pending[start..<end]), to: output, structured: structured)
                 start = end + 1
             }
             pending = Data(pending[start...])
         }
-        guard pending.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        if !pending.isEmpty {
+            try writeScrubbedLine(pending, to: output, structured: structured)
+        }
         try output.close()
         didClose = true
     }
 
-    private static func stageTrace(session: LogStore.Session, include: Bool, contents: URL) -> Part {
+    private static func writeScrubbedLine(_ data: Data, to output: FileHandle, structured: Bool) throws {
+        let scrubbed: Data
+        if structured {
+            scrubbed = try scrubJSON(data)
+        } else {
+            guard let text = String(data: data, encoding: .utf8) else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            scrubbed = Data(LogScrubber.scrub(text).utf8)
+        }
+        try output.write(contentsOf: scrubbed)
+        try output.write(contentsOf: Data([0x0A]))
+    }
+
+    private static func scrubJSON(_ data: Data) throws -> Data {
+        let value = try JSONSerialization.jsonObject(with: data)
+        return try JSONSerialization.data(withJSONObject: scrubJSONValue(value), options: [.sortedKeys])
+    }
+
+    private static func scrubJSONValue(_ value: Any) -> Any {
+        switch value {
+        case let text as String: return LogScrubber.scrub(text)
+        case let object as [String: Any]: return object.mapValues(scrubJSONValue)
+        case let array as [Any]: return array.map(scrubJSONValue)
+        default: return value
+        }
+    }
+
+    private static func stageTrace(id: UUID, scrub: Bool, contents: URL, cancellation: LogQueryHandle) -> Part {
         let name = "Keystroke trace"
-        guard include else { return Part(name, .omitted, "Raw artifacts were not selected.") }
         let file = "trace.ndjson"
         do {
-            let scope: KeystrokeTraceSession = session.kind == .dictation
-                ? .dictation(session.id) : .keyboardAppearance(session.id)
-            let data = try KeystrokeTraceFileStore.exportTrace(for: scope)
+            let data = try KeystrokeTraceFileStore.exportTrace(for: .dictation(id))
             guard !data.isEmpty else { return Part(name, .unavailable, "No retained exact trace rows.") }
-            try data.write(to: contents.appendingPathComponent(file), options: .atomic)
-            return Part(name, .included, "Raw exact trace records only.", file: file)
+            var output = data
+            if scrub {
+                output = Data()
+                for row in data.split(separator: 0x0A) {
+                    try checkCancellation(cancellation)
+                    output.append(try scrubJSON(Data(row)))
+                    output.append(0x0A)
+                }
+            }
+            try output.write(to: contents.appendingPathComponent(file), options: .atomic)
+            return Part(name, .included, "Exact dictation trace records only.", file: file)
         } catch {
             return Part(name, .failed, "Could not read, validate, or write the retained trace.")
         }
     }
 
-    private static func stageAttachment(_ kind: DictationDiagnosticsAttachment.Kind, include: Bool,
-                                        attachments: [DictationDiagnosticsAttachment],
-                                        staging: URL, contents: URL) -> Part {
-        let name = kind == .audio ? "Audio" : "VAD telemetry"
-        guard include else { return Part(name, .omitted, "This attachment was not selected.") }
-        guard let attachment = attachments.first(where: { $0.kind == kind }) else {
-            return Part(name, .unavailable, "No attachment was found for this UUID.")
+    private static func stageArtifacts(
+        target: Target, scrub: Bool, staging: URL, contents: URL, cancellation: LogQueryHandle
+    ) async throws -> (mode: ArtifactStore.Mode?, parts: [Part]) {
+        let store = ArtifactStore.shared
+        let textParts: [ArtifactStore.Part] = [.responseEvents, .serverFinal, .recoveredServerFinal,
+                                                .deliveredFinal, .vadTelemetry]
+        guard let generation = target.generation else {
+            guard try await store.latestMetadata() == nil else { throw ExportFailure.snapshotChanged }
+            return (nil, (["Full audio", "Local chunks"] + textParts.map(\.filename)).map {
+                Part($0, .unavailable, "No committed artifacts for this legacy dictation.")
+            })
         }
-        guard attachment.availability == .present else {
-            return Part(name, .unavailable, "Attachment status: \(attachment.availability.rawValue).")
+        guard let lease = try await store.acquireExportLease(for: target.session.id, generation: generation) else {
+            throw ExportFailure.snapshotChanged
         }
-        guard let source = attachment.url else {
-            return Part(name, .failed, "The retained attachment did not provide a file.")
-        }
-        let files = FileManager.default
-        guard files.fileExists(atPath: source.path) else {
-            return Part(name, .unavailable, "The retained file disappeared before export.")
-        }
-        let stem = kind == .audio ? "audio" : "vad-telemetry"
-        let file = "\(stem).\(source.pathExtension)"
-        let destination = staging.appendingPathComponent(file)
-        do {
-            try files.copyItem(at: source, to: destination)
-            try files.moveItem(at: destination, to: contents.appendingPathComponent(file))
-            return Part(name, .included, "Retained attachment linked to this UUID.", file: file)
-        } catch {
-            removeTemporaryItem(destination)
-            if !files.fileExists(atPath: source.path) {
-                return Part(name, .unavailable, "The retained file disappeared during export.")
+        return try withExtendedLifetime(lease) {
+            let metadata = lease.metadata
+            var parts: [Part] = []
+            let audio: ArtifactStore.Part = metadata.mode == .batch ? .batchAudio : .streamAudio
+            let expected = [audio] + textParts
+            let stored = metadata.parts.map(\.part)
+            for part in stored + expected.filter({ !stored.contains($0) }) {
+                try checkCancellation(cancellation)
+                let file = part.filename
+                let availability = metadata.parts.first { $0.part == part }?.availability
+                guard availability == .present else {
+                    let reason = availability.map { "Capture status: \($0.rawValue)." } ?? "Not captured."
+                    parts.append(Part(file, .unavailable, reason))
+                    continue
+                }
+                guard let source = lease.url(for: part) else {
+                    parts.append(Part(file, .failed, "Committed file reference missing."))
+                    continue
+                }
+                let destination = staging.appendingPathComponent(file)
+                do {
+                    switch part {
+                    case .responseEvents, .vadTelemetry:
+                        if scrub {
+                            try writeScrubbedLines(from: source, to: destination, structured: true,
+                                                   cancellation: cancellation)
+                        } else {
+                            try copyFile(from: source, to: destination, cancellation: cancellation)
+                        }
+                    case .serverFinal, .recoveredServerFinal, .deliveredFinal:
+                        if scrub {
+                            let text = try String(contentsOf: source, encoding: .utf8)
+                            try Data(LogScrubber.scrub(text).utf8).write(to: destination, options: .atomic)
+                        } else {
+                            try copyFile(from: source, to: destination, cancellation: cancellation)
+                        }
+                    default:
+                        try copyFile(from: source, to: destination, cancellation: cancellation)
+                    }
+                    try FileManager.default.moveItem(at: destination, to: contents.appendingPathComponent(file))
+                    parts.append(Part(file, .included, "Committed dictation artifact.", file: file))
+                } catch {
+                    try checkCancellation(cancellation)
+                    removeTemporaryItem(destination)
+                    parts.append(Part(file, .failed, "Could not read, scrub, or stage the committed file."))
+                }
             }
-            return Part(name, .failed, "Could not copy the retained attachment.")
+            let hasLocalChunks = stored.contains { part in
+                if case .localChunk = part { return true }
+                return false
+            }
+            if !hasLocalChunks {
+                parts.append(Part("Local chunks", .unavailable, "No local chunks were captured."))
+            }
+            return (metadata.mode, parts)
         }
     }
 
-    private static func stageMetricKit(interval: ClosedRange<Int64>, include: Bool, contents: URL) -> Part {
+    fileprivate static func copyFile(from source: URL, to destination: URL, cancellation: LogQueryHandle?) throws {
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil,
+                                             attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let output = try FileHandle(forWritingTo: destination)
+        var didClose = false
+        defer { if !didClose { try? output.close() } }
+        while let block = try input.read(upToCount: 64 * 1024), !block.isEmpty {
+            try checkCancellation(cancellation)
+            try output.write(contentsOf: block)
+        }
+        try output.close()
+        didClose = true
+    }
+
+    private static func stageMetricKit(interval: ClosedRange<Int64>?, scrub: Bool, contents: URL) -> Part {
         let name = "MetricKit — \(overlapLabel)"
-        guard include else { return Part(name, .omitted, "MetricKit reports were not selected.") }
+        guard let interval else { return Part(name, .unavailable, "No known start/end interval.") }
         let file = "metrickit-time-overlap-unconfirmed.json"
         do {
             let reports = try MetricKitSubscriber.reports(overlappingNs: interval)
             guard !reports.isEmpty else { return Part(name, .unavailable, "No stored report timestamps overlap.") }
-            let rows = reports.map {
-                OverlappingReport(timestampMs: $0.timestampMs, kind: $0.report.kind,
-                                  summary: $0.report.summary, rawJSON: $0.report.rawJSON)
+            let rows = try reports.map {
+                let report = $0.report
+                let rawJSON = scrub
+                    ? String(decoding: try scrubJSON(Data(report.rawJSON.utf8)), as: UTF8.self)
+                    : report.rawJSON
+                return OverlappingReport(timestampMs: $0.timestampMs,
+                                         kind: scrub ? LogScrubber.scrub(report.kind) : report.kind,
+                                         summary: scrub ? LogScrubber.scrub(report.summary) : report.summary,
+                                         rawJSON: rawJSON)
             }
             let encoder = JSONEncoder()
             try encoder.encode(rows).write(to: contents.appendingPathComponent(file), options: .atomic)
-            return Part(name, .included, "\(overlapLabel). Not exact session evidence.", file: file)
+            return Part(name, .included, "\(overlapLabel). Reports: \(rows.count).", file: file)
         } catch {
             return Part(name, .failed, "Could not read, validate, or write stored reports.")
         }
@@ -540,13 +631,18 @@ enum SessionBundle {
 }
 
 enum DiagnosticsZip {
-    static func write(directory: URL, to destination: URL) throws {
+    static func write(directory: URL, to destination: URL, cancellation: LogQueryHandle? = nil) throws {
+        try SessionBundle.checkCancellation(cancellation)
         var coordinationError: NSError?
         var copyError: Error?
         NSFileCoordinator().coordinate(readingItemAt: directory, options: .forUploading,
                                        error: &coordinationError) { zippedURL in
             do {
-                try FileManager.default.copyItem(at: zippedURL, to: destination)
+                if let cancellation {
+                    try SessionBundle.copyFile(from: zippedURL, to: destination, cancellation: cancellation)
+                } else {
+                    try FileManager.default.copyItem(at: zippedURL, to: destination)
+                }
             } catch {
                 copyError = error
             }

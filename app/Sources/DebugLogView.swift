@@ -117,6 +117,7 @@ private enum CustomLogDateLimits {
 }
 
 private struct CustomLogExportRequest: Sendable {
+    let sessionID: UUID?
     let sinceNs: Int64
     let untilNs: Int64
     let generation: Int
@@ -156,6 +157,26 @@ private enum DeleteAction {
     case all
     case crashReports
     case everything
+}
+
+private struct DeleteScope: Equatable {
+    let sessionID: UUID?
+    let levels: Set<LogLevel>?
+    let components: Set<LogComponent>?
+    let timeRange: TimeRangeFilter
+    let customRange: CustomDateRange?
+    let search: String?
+    let selectedRows: Set<Int64>?
+
+    var hasFilters: Bool {
+        levels != nil || components != nil || timeRange != .all || search != nil
+    }
+}
+
+private struct DeleteConfirmation {
+    let scope: DeleteScope
+    let sinceNs: Int64?
+    let untilNs: Int64?
 }
 
 // MARK: - Shared Formatting
@@ -285,11 +306,9 @@ private func daySeparatorView(for date: Date) -> some View {
 // MARK: - Debug Log View
 
 struct DebugLogView: View {
-    @EnvironmentObject private var dictationViewModel: DictationViewModel
     @State private var selectedSession: LogStore.Session?
     @State private var sessionQueryError: String?
     @State private var isSessionPickerPresented = false
-    @State private var isSessionSharePresented = false
     @AccessibilityFocusState private var isSessionControlFocused: Bool
     @State private var lines: [LogLine] = []
     @State private var diagnostics: [String] = []
@@ -320,7 +339,7 @@ struct DebugLogView: View {
     @State private var totalCount: Int = 0
     @State private var isLoadingMore = false
     @State private var showDeleteConfirmation = false
-    @State private var pendingDeleteAction: DeleteAction?
+    @State private var pendingDelete: DeleteConfirmation?
     @State private var showActionFeedback = false
     @State private var actionFeedbackText: String = ""
     @State private var actionFeedbackIsError = false
@@ -371,40 +390,7 @@ struct DebugLogView: View {
         .confirmationDialog("Delete Data",
                             isPresented: $showDeleteConfirmation,
                             titleVisibility: .visible) {
-            if !crashReports.isEmpty {
-                Button("Clear Crash Reports", role: .destructive) {
-                    pendingDeleteAction = .crashReports
-                    executeDelete(.crashReports)
-                }
-            }
-            Button("Delete Visible Logs", role: .destructive) {
-                pendingDeleteAction = .visible
-                executeDelete(.visible)
-            }
-            .disabled(searchText != appliedSearchText)
-            Button("Delete Older Than 1 Day", role: .destructive) {
-                pendingDeleteAction = .olderThan1Day
-                executeDelete(.olderThan1Day)
-            }
-            Button("Delete Older Than 1 Week", role: .destructive) {
-                pendingDeleteAction = .olderThan1Week
-                executeDelete(.olderThan1Week)
-            }
-            Button("Delete Older Than 1 Month", role: .destructive) {
-                pendingDeleteAction = .olderThan1Month
-                executeDelete(.olderThan1Month)
-            }
-            Button("Delete All Logs", role: .destructive) {
-                pendingDeleteAction = .all
-                executeDelete(.all)
-            }
-            if !crashReports.isEmpty {
-                Button("Delete Everything", role: .destructive) {
-                    pendingDeleteAction = .everything
-                    executeDelete(.everything)
-                }
-            }
-            Button("Cancel", role: .cancel) {}
+            deleteOptions
         } message: {
             Text("Select what to delete. Deleted data cannot be recovered.")
         }
@@ -423,14 +409,7 @@ struct DebugLogView: View {
         .sheet(isPresented: $isSessionPickerPresented, onDismiss: {
             isSessionControlFocused = true
         }) {
-            DebugLogSessionPicker(selectedID: selectedSession?.id, select: selectSession)
-        }
-        .sheet(isPresented: $isSessionSharePresented, onDismiss: {
-            isSessionControlFocused = true
-        }) {
-            if let selectedSession {
-                DebugLogSessionShare(session: selectedSession, viewModel: dictationViewModel)
-            }
+            DebugLogSessionPicker(selectedID: selectedSession?.id, scrubPII: scrubPII, select: selectSession)
         }
         .task {
             await Task.detached(priority: .utility) { SessionBundle.cleanupStaleExports() }.value
@@ -448,7 +427,10 @@ struct DebugLogView: View {
         }
         .onChange(of: selectedFilter) { _, _ in refresh() }
         .onChange(of: selectedComponents) { _, _ in refresh() }
+        .onChange(of: searchText) { _, _ in invalidateDeleteConfirmation() }
         .onChange(of: timeRange) { _, newValue in
+            invalidateDeleteConfirmation()
+            cancelActiveCustomRangeExport()
             if newValue == .custom && !didInitializeCustomDateRange {
                 let now = Date()
                 customDateRange = CustomDateRange(
@@ -467,6 +449,7 @@ struct DebugLogView: View {
             if newKeys.isEmpty { refreshGuard() }
         }
         .onChange(of: selectedIDs) { _, newIDs in
+            invalidateDeleteConfirmation()
             if newIDs.isEmpty { refreshGuard() }
         }
         .onChange(of: expandedReportID) { _, newValue in
@@ -486,6 +469,7 @@ struct DebugLogView: View {
             cancelActiveQuery()
             cancelActiveDelete()
             cancelActiveCustomRangeExport()
+            invalidateDeleteConfirmation()
             clearLoadedLogState()
         }
         .overlay(alignment: .bottom) {
@@ -501,17 +485,24 @@ struct DebugLogView: View {
         Button {
             isSessionPickerPresented = true
         } label: {
-            VStack(alignment: .leading) {
-                Text(selectedSession?.displayTitle ?? "All logs")
+            HStack {
                 if let selectedSession {
-                    Text(selectedSession.displayOutcome)
+                    Text("\(selectedSession.started.formatted(date: .abbreviated, time: .shortened)) · \(selectedSession.displayOutcome)")
+                        .multilineTextAlignment(.leading)
+                        .layoutPriority(1)
+                    Spacer(minLength: 8)
+                    Text(String(selectedSession.id.uuidString.prefix(8)))
                         .font(.caption)
+                        .monospaced()
+                        .fixedSize()
+                } else {
+                    Text("All logs")
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.bordered)
-        .accessibilityLabel("Log session")
+        .accessibilityLabel(selectedSession.map { "Log session UUID \($0.id.uuidString)" } ?? "Log session")
         .accessibilityValue(
             selectedSession.map { "\($0.displayTitle), \($0.displayOutcome)" } ?? "All logs"
         )
@@ -591,7 +582,7 @@ struct DebugLogView: View {
                     .font(.caption)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if selectedSession == nil {
+                    if sessionQueryError == nil {
                         HStack {
                             Spacer()
                             Button(action: beginCustomRangeExport) {
@@ -688,19 +679,6 @@ struct DebugLogView: View {
 
     private var mainList: some View {
         List(selection: $selectedIDs) {
-            if let selectedSession {
-                Section("Session diagnostics") {
-                    Text(selectedSession.id.uuidString)
-                        .font(.caption)
-                        .textSelection(.enabled)
-                        .accessibilityLabel("Session UUID \(selectedSession.id.uuidString)")
-                    Button("Share session bundle") { isSessionSharePresented = true }
-                        .disabled(sessionQueryError != nil)
-                    Text(SessionBundle.coverageNotice)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
             crashReportsSection
             diagnosticsSection
             if lines.isEmpty && diagnostics.isEmpty && crashReports.isEmpty {
@@ -892,7 +870,6 @@ struct DebugLogView: View {
             scrubPII: scrubPII,
             onToggle: { toggleExpand(line.raw) },
             onLongPress: {
-                guard selectedSession == nil else { return }
                 withAnimation {
                     editMode = .active
                     selectedIDs.insert(line.id)
@@ -908,28 +885,24 @@ struct DebugLogView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        if selectedSession == nil {
-            ToolbarItem(placement: .navigationBarLeading) {
-                editModeButton
-            }
+        ToolbarItem(placement: .navigationBarLeading) {
+            editModeButton
         }
         ToolbarItem(placement: .navigationBarTrailing) {
             scrubPIIButton
         }
-        if selectedSession == nil {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                shareButton
-            }
+        ToolbarItem(placement: .navigationBarTrailing) {
+            shareButton
         }
         ToolbarItem(placement: .navigationBarTrailing) {
             refreshButton
         }
-        if selectedSession == nil {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button(action: { showDeleteConfirmation = true }) {
-                    Image(systemName: "trash")
-                }
+        ToolbarItem(placement: .navigationBarTrailing) {
+            Button(action: presentDeleteConfirmation) {
+                Image(systemName: "trash")
             }
+            .accessibilityLabel("Delete logs")
+            .disabled(activeDeleteHandle != nil || searchText != appliedSearchText)
         }
     }
 
@@ -940,6 +913,7 @@ struct DebugLogView: View {
         } label: {
             Image(systemName: editMode == .active ? "checkmark.circle.fill" : "checklist")
         }
+        .accessibilityLabel(editMode == .active ? "Done selecting logs" : "Select logs")
     }
 
     private var scrubPIIButton: some View {
@@ -954,6 +928,8 @@ struct DebugLogView: View {
         Button(action: presentLogShareSheet) {
             Image(systemName: "square.and.arrow.up")
         }
+        .accessibilityLabel("Share log entries")
+        .disabled(isLoading || selectedOrFilteredLines.isEmpty || searchText != appliedSearchText)
     }
 
     private var refreshButton: some View {
@@ -991,8 +967,7 @@ struct DebugLogView: View {
         clearLoadedLogState()
         expandedReportID = nil
         editMode = .inactive
-        pendingDeleteAction = nil
-        showDeleteConfirmation = false
+        invalidateDeleteConfirmation()
         selectedSession = session
         refresh()
     }
@@ -1073,6 +1048,7 @@ struct DebugLogView: View {
     }
 
     private func refresh(updateSession: Bool = false) {
+        invalidateDeleteConfirmation()
         cancelActiveCustomRangeExport()
         sessionQueryError = nil
         let session = selectedSession
@@ -1176,6 +1152,7 @@ struct DebugLogView: View {
     }
 
     private func presentLogShareSheet() {
+        guard !isLoading, searchText == appliedSearchText, !selectedOrFilteredLines.isEmpty else { return }
         let rawText = selectedOrFilteredLines.map(\.raw).joined(separator: "\n")
         shareSheetText = scrubPII ? LogScrubber.scrub(rawText) : rawText
         isShareSheetPresented = true
@@ -1219,14 +1196,14 @@ struct DebugLogView: View {
 
     @MainActor
     private func beginCustomRangeExport() {
-        guard selectedSession == nil,
-              !isExportingCustomRange,
+        guard !isExportingCustomRange,
               activeCustomExportHandle == nil,
               timeRange == .custom else { return }
         let bounds = timeRangeToBounds()
         guard let sinceNs = bounds.sinceNs, let untilNs = bounds.untilNs else { return }
 
         let request = CustomLogExportRequest(
+            sessionID: selectedSession?.id,
             sinceNs: sinceNs,
             untilNs: untilNs,
             generation: refreshGeneration,
@@ -1240,11 +1217,7 @@ struct DebugLogView: View {
         DispatchQueue.global(qos: .userInitiated).async {
             let estimate: CustomLogExportEstimate
             do {
-                let result = try LogStore.shared.rangeCountAndRawBytes(
-                    sinceNs: request.sinceNs,
-                    untilNs: request.untilNs,
-                    cancellation: handle
-                )
+                let result = try Self.customRangeEstimate(request, handle: handle)
                 estimate = CustomLogExportEstimate(
                     count: result.count,
                     estimatedBytes: result.estimatedBytes
@@ -1280,6 +1253,17 @@ struct DebugLogView: View {
                 fetchAndCopyCustomRange(request, exportID: exportID, handle: handle)
             }
         }
+    }
+
+    nonisolated private static func customRangeEstimate(
+        _ request: CustomLogExportRequest, handle: LogQueryHandle
+    ) throws -> (count: Int, estimatedBytes: Int64) {
+        if let id = request.sessionID {
+            return try LogStore.shared.rangeCountAndRawBytes(
+                sessionID: id, sinceNs: request.sinceNs, untilNs: request.untilNs, cancellation: handle)
+        }
+        return try LogStore.shared.rangeCountAndRawBytes(
+            sinceNs: request.sinceNs, untilNs: request.untilNs, cancellation: handle)
     }
 
     @MainActor
@@ -1348,7 +1332,12 @@ struct DebugLogView: View {
     private func isCurrentCustomExport(_ request: CustomLogExportRequest,
                                       exportID: UUID,
                                       handle: LogQueryHandle) -> Bool {
-        isViewVisible
+        let bounds = timeRangeToBounds()
+        return isViewVisible
+            && request.sessionID == selectedSession?.id
+            && timeRange == .custom
+            && request.sinceNs == bounds.sinceNs
+            && request.untilNs == bounds.untilNs
             && request.generation == refreshGeneration
             && activeCustomExportID == exportID
             && activeCustomExportHandle === handle
@@ -1363,11 +1352,14 @@ struct DebugLogView: View {
         // Only the final text escapes; row and formatting intermediates drain here.
         let result = try autoreleasepool {
             let fetchStartedAt = DispatchTime.now().uptimeNanoseconds
-            let entries = try LogStore.shared.exportRange(
-                sinceNs: request.sinceNs,
-                untilNs: request.untilNs,
-                cancellation: handle
-            )
+            let entries: [LogLine]
+            if let id = request.sessionID {
+                entries = try LogStore.shared.exportRange(
+                    sessionID: id, sinceNs: request.sinceNs, untilNs: request.untilNs, cancellation: handle)
+            } else {
+                entries = try LogStore.shared.exportRange(
+                    sinceNs: request.sinceNs, untilNs: request.untilNs, cancellation: handle)
+            }
             let fetchEndedAt = DispatchTime.now().uptimeNanoseconds
             guard !handle.isCancelled else { throw LogStoreError.cancelled }
 
@@ -1482,8 +1474,60 @@ struct DebugLogView: View {
         showExportError = true
     }
 
+    private var currentDeleteScope: DeleteScope {
+        DeleteScope(sessionID: selectedSession?.id, levels: levelFilterToSet(),
+                    components: componentsForQuery(selectedComponents), timeRange: timeRange,
+                    customRange: timeRange == .custom ? customDateRange : nil, search: logSearch,
+                    selectedRows: selectedIDs.isEmpty ? nil : Set(selectedIDs.map { Int64($0) }))
+    }
+
+    private func presentDeleteConfirmation() {
+        guard searchText == appliedSearchText, activeDeleteHandle == nil else { return }
+        let bounds = timeRangeToBounds()
+        pendingDelete = DeleteConfirmation(scope: currentDeleteScope, sinceNs: bounds.sinceNs, untilNs: bounds.untilNs)
+        showDeleteConfirmation = true
+    }
+
+    private func invalidateDeleteConfirmation() {
+        pendingDelete = nil
+        showDeleteConfirmation = false
+    }
+
+    @ViewBuilder
+    private var deleteOptions: some View {
+        if let scope = pendingDelete?.scope {
+            if scope.sessionID == nil && scope.selectedRows == nil && !crashReports.isEmpty {
+                Button("Clear Crash Reports", role: .destructive) { executeDelete(.crashReports) }
+            }
+            if scope.selectedRows != nil {
+                Button("Delete Selected Logs", role: .destructive) { executeDelete(.visible) }
+            } else {
+                if scope.hasFilters || scope.sessionID == nil {
+                    Button(scope.hasFilters ? "Delete Matching Logs" : "Delete Visible Logs", role: .destructive) {
+                        executeDelete(.visible)
+                    }
+                }
+                let prefix = scope.sessionID == nil ? "Delete Older Than" : "Delete Dictation Logs Older Than"
+                Button("\(prefix) 1 Day", role: .destructive) { executeDelete(.olderThan1Day) }
+                Button("\(prefix) 1 Week", role: .destructive) { executeDelete(.olderThan1Week) }
+                Button("\(prefix) 1 Month", role: .destructive) { executeDelete(.olderThan1Month) }
+                Button(scope.sessionID == nil ? "Delete All Logs" : "Delete All Logs for This Dictation",
+                       role: .destructive) { executeDelete(.all) }
+                if scope.sessionID == nil && !crashReports.isEmpty {
+                    Button("Delete Everything", role: .destructive) { executeDelete(.everything) }
+                }
+            }
+        }
+        Button("Cancel", role: .cancel, action: invalidateDeleteConfirmation)
+    }
+
     private func executeDelete(_ action: DeleteAction) {
-        guard selectedSession == nil else { return }
+        guard let confirmation = pendingDelete, confirmation.scope == currentDeleteScope,
+              searchText == appliedSearchText, activeDeleteHandle == nil else { return }
+        invalidateDeleteConfirmation()
+        let scope = confirmation.scope
+        if scope.selectedRows != nil, action != .visible { return }
+        if scope.sessionID != nil, action == .crashReports || action == .everything { return }
         if case .crashReports = action {
             MetricKitSubscriber.clear()
             crashReports = []
@@ -1495,61 +1539,44 @@ struct DebugLogView: View {
             MetricKitSubscriber.clear()
             crashReports = []
         }
-        if case .visible = action, selectedComponents.isEmpty {
-            showActionFeedback(text: "Deleted 0 logs", isError: false)
-            refresh()
-            return
-        }
-
         let handle = beginDelete()
-        let levels = levelFilterToSet()
-        let components = componentsForQuery(selectedComponents)
-        let bounds = timeRangeToBounds()
-        let search = logSearch
-
+        let now = Date()
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let feedbackText: String
                 switch action {
                 case .visible:
-                    let count = try LogStore.shared.deleteFiltered(
-                        levels: levels,
-                        components: components,
-                        sinceNs: bounds.sinceNs,
-                        untilNs: bounds.untilNs,
-                        search: search,
-                        cancellation: handle)
+                    let count: Int
+                    if let id = scope.sessionID {
+                        count = try LogStore.shared.deleteFiltered(
+                            sessionID: id, levels: scope.levels, components: scope.components,
+                            sinceNs: confirmation.sinceNs, untilNs: confirmation.untilNs,
+                            search: scope.search, selectedRowIDs: scope.selectedRows, cancellation: handle)
+                    } else {
+                        count = try LogStore.shared.deleteFiltered(
+                            levels: scope.levels, components: scope.components,
+                            sinceNs: confirmation.sinceNs, untilNs: confirmation.untilNs,
+                            search: scope.search, selectedRowIDs: scope.selectedRows, cancellation: handle)
+                    }
                     feedbackText = "Deleted \(count) logs"
-                case .olderThan1Day:
-                    let cutoff = Int64(
-                        (Date().addingTimeInterval(-86400)).timeIntervalSince1970 * 1_000_000_000
-                    )
-                    let count = try LogStore.shared.deleteOlderThan(
-                        tsNs: cutoff,
-                        cancellation: handle
-                    )
-                    feedbackText = "Deleted \(count) logs"
-                case .olderThan1Week:
-                    let cutoff = Int64(
-                        (Date().addingTimeInterval(-604800)).timeIntervalSince1970 * 1_000_000_000
-                    )
-                    let count = try LogStore.shared.deleteOlderThan(
-                        tsNs: cutoff,
-                        cancellation: handle
-                    )
-                    feedbackText = "Deleted \(count) logs"
-                case .olderThan1Month:
-                    let cutoff = Int64(
-                        (Date().addingTimeInterval(-2592000)).timeIntervalSince1970 * 1_000_000_000
-                    )
-                    let count = try LogStore.shared.deleteOlderThan(
-                        tsNs: cutoff,
-                        cancellation: handle
-                    )
+                case .olderThan1Day, .olderThan1Week, .olderThan1Month:
+                    let days: Double = action == .olderThan1Day ? 1 : (action == .olderThan1Week ? 7 : 30)
+                    let cutoff = Int64(now.addingTimeInterval(-days * 86400).timeIntervalSince1970 * 1e9)
+                    let count: Int
+                    if let id = scope.sessionID {
+                        count = try LogStore.shared.deleteOlderThan(sessionID: id, tsNs: cutoff, cancellation: handle)
+                    } else {
+                        count = try LogStore.shared.deleteOlderThan(tsNs: cutoff, cancellation: handle)
+                    }
                     feedbackText = "Deleted \(count) logs"
                 case .all:
-                    try LogStore.shared.clear(cancellation: handle)
-                    feedbackText = "Deleted all logs"
+                    if let id = scope.sessionID {
+                        let count = try LogStore.shared.deleteFiltered(sessionID: id, cancellation: handle)
+                        feedbackText = "Deleted \(count) logs"
+                    } else {
+                        try LogStore.shared.clear(cancellation: handle)
+                        feedbackText = "Deleted all logs"
+                    }
                 case .crashReports:
                     feedbackText = "Cleared crash reports"
                 case .everything:
@@ -1571,7 +1598,7 @@ struct DebugLogView: View {
                     activeDeleteHandle = nil
                     guard !handle.isCancelled else { return }
                     showActionFeedback(
-                        text: "Delete failed — database may be corrupted; recovering…",
+                        text: "Could not delete logs. Try again.",
                         isError: true
                     )
                     refresh()
