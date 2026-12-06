@@ -506,6 +506,11 @@ struct ChunkSplitterSettingsView: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
 
+            Toggle("Keep Dictation Audio for Diagnostics", isOn: $settings.dictationDiagnosticsAudioRetentionEnabled)
+            Text("Keeps a local copy for up to 24 hours, with a 100 MiB total limit. This setting does not upload audio. Turning it off deletes these copies, not saved recovery recordings.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
             Text("\(telemetryURLs.count) of 20 telemetry recordings retained")
                 .font(.caption)
                 .foregroundColor(.secondary)

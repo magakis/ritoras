@@ -790,6 +790,13 @@ final class DictationViewModel: ObservableObject {
         replacementFinalizingSessionIDs.contains(id) && activeID != id
     }
 
+    func diagnosticsAttachments(for id: UUID) async -> [DictationDiagnosticsAttachment] {
+        let recordingInProgress = (activeID == id && isActivePhase(phase))
+            || cancellationInProgressID == id || replacementFinalizingSessionIDs.contains(id)
+        return await DictationDiagnosticsAudioStore.shared.attachments(
+            for: id, recordingInProgress: recordingInProgress)
+    }
+
     func reconcileOnActivation() {
         if let pendingCancel = SharedConfig.pendingDictationCancel(),
            activeID == pendingCancel.id,
@@ -2343,6 +2350,9 @@ final class DictationViewModel: ObservableObject {
                         pending.terminalAt = Date()
                         guard FailedJobStore.shared.updatePending(pending) else {
                             if isDetachedReplacement {
+                                if !text.isEmpty {
+                                    DictationDiagnosticsAudioStore.shared.retainFinalizedRecording(at: url, for: id)
+                                }
                                 TranscriptionHistory.shared.add(text: text, id: id)
                                 self.removeDeliveredFailedJobRecord(for: id)
                                 self.publishFinalizingSessionTerminalSnapshot(
@@ -2353,6 +2363,9 @@ final class DictationViewModel: ObservableObject {
                             }
                             throw WhisperError.jobFailed("Could not finalize transcription recovery state")
                         }
+                    }
+                    if !text.isEmpty {
+                        DictationDiagnosticsAudioStore.shared.retainFinalizedRecording(at: url, for: id)
                     }
                     TranscriptionHistory.shared.add(text: text, id: id)
                     if isDetachedReplacement {
@@ -2805,6 +2818,7 @@ final class DictationViewModel: ObservableObject {
                                 errorMessage: replacementFailureMessages[id]
                                     ?? "Nothing was heard. Try again.")
                         } else {
+                            DictationDiagnosticsAudioStore.shared.retainFinalizedRecording(at: streamWavURL, for: id)
                             TranscriptionHistory.shared.add(text: text, id: id)
                             removeDeliveredFailedJobRecord(for: id)
                             publishFinalizingSessionTerminalSnapshot(
@@ -2853,6 +2867,7 @@ final class DictationViewModel: ObservableObject {
 
                         guard activeID == id else { return }
 
+                        DictationDiagnosticsAudioStore.shared.retainFinalizedRecording(at: streamWavURL, for: id)
                         TranscriptionHistory.shared.add(text: text, id: id)
                         let fullRecordingUploadEnabled = SharedConfig.fullRecordingUploadEnabled()
                         fullRecordingUploadTelemetry?.uploadEnabled = fullRecordingUploadEnabled
@@ -3156,6 +3171,8 @@ final class DictationViewModel: ObservableObject {
                finalReceived,
                let finalText = snapshot.terminalAggregate,
                !finalText.isEmpty {
+                DictationDiagnosticsAudioStore.shared.retainFinalizedRecording(
+                    at: RecordingStore.shared.streamWavURL(for: id), for: id)
                 TranscriptionHistory.shared.add(text: finalText, id: id)
                 removeDeliveredFailedJobRecord(for: id)
                 publishFinalizingSessionTerminalSnapshot(
@@ -3186,6 +3203,8 @@ final class DictationViewModel: ObservableObject {
            finalReceived,
            let finalText = snapshot.terminalAggregate,
            !finalText.isEmpty {
+            DictationDiagnosticsAudioStore.shared.retainFinalizedRecording(
+                at: RecordingStore.shared.streamWavURL(for: id), for: id)
             TranscriptionHistory.shared.add(text: finalText, id: id)
             if !replacementFinalizingSessionIDs.contains(id) {
                 RecordingStore.shared.deleteStreamWav(for: id)
