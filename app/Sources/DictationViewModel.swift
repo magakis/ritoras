@@ -3796,7 +3796,7 @@ final class DictationViewModel: ObservableObject {
             }
 
             captureRecoveredArtifacts(id: jobId, audio: audioURL, text: text,
-                                      delivered: recoveredViaFallback && canContinueSession(jobId),
+                                      delivered: (recoveredViaFallback ?? false) && canContinueSession(jobId),
                                       endedAt: pending.terminalAt ?? Date(), provenance: pending.artifactProvenance)
             guard TranscriptionHistory.shared.entries.contains(where: { $0.id == jobId }),
                   removeCompletedRecoveryState(jobId: jobId) else {
