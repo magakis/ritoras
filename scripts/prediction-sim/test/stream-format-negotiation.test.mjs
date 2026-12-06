@@ -11,22 +11,16 @@ import {
   timeoutDecision,
 } from '../lib/stream-format-negotiation.mjs';
 
-const DEFAULT_CLEANUP_PREFERENCES = Object.freeze({
-  styling: 'serverDefault',
-  structure: 'serverDefault',
-  context: 'serverDefault',
-});
-
 describe('stream format negotiation', () => {
-  it('keeps the all-default AAC CONFIG frame unchanged', () => {
+  it('sends an AAC CONFIG with only audio negotiation fields', () => {
     assert.strictEqual(
-      configMessage(16_000, true, DEFAULT_CLEANUP_PREFERENCES),
+      configMessage(16_000),
       '{"type":"CONFIG","format":"aac-m4a","sampleRate":16000,"channels":1,"bitrate":64000,"protocol":2}',
     );
   });
 
   it('declares the configured 48 kHz source rate and rejects unsupported rates', () => {
-    assert.deepStrictEqual(JSON.parse(configMessage(48_000, true, DEFAULT_CLEANUP_PREFERENCES)), {
+    assert.deepStrictEqual(JSON.parse(configMessage(48_000)), {
       type: 'CONFIG',
       format: STREAM_AUDIO_FORMAT.AAC_M4A,
       sampleRate: 48_000,
@@ -34,90 +28,51 @@ describe('stream format negotiation', () => {
       bitrate: 64_000,
       protocol: 2,
     });
-    assert.strictEqual(configMessage(44_100, true, DEFAULT_CLEANUP_PREFERENCES), null);
-    assert.notStrictEqual(configMessage(44_100, false, DEFAULT_CLEANUP_PREFERENCES), null);
+    assert.strictEqual(configMessage(44_100), null);
   });
 
-  it('includes selected cleanup fields and omits server-default fields', () => {
-    const cleanupPreferences = {
-      styling: 'formal',
-      structure: 'serverDefault',
-      context: 'email',
-    };
-    const message = JSON.parse(configMessage(16_000, true, cleanupPreferences));
-    assert.deepStrictEqual(message, {
-      type: 'CONFIG',
-      format: STREAM_AUDIO_FORMAT.AAC_M4A,
-      sampleRate: 16_000,
-      channels: 1,
-      bitrate: 64_000,
-      protocol: 2,
-      cleanup_styling: 'formal',
-      cleanup_context: 'email',
-    });
-  });
-
-  it('sends cleanup-only CONFIG in legacy PCM format when AAC is disabled', () => {
-    const cleanupPreferences = {
-      styling: 'serverDefault',
-      structure: 'lists',
-      context: 'serverDefault',
-    };
-
-    assert.strictEqual(shouldSendConfig(false, false, cleanupPreferences), true);
-    assert.strictEqual(
-      configMessage(16_000, false, cleanupPreferences),
-      '{"type":"CONFIG","format":"f32le","protocol":2,"cleanup_structure":"lists"}',
-    );
-    assert.strictEqual(initialMode(true), null);
-  });
-
-  it('sends no CONFIG for all-default legacy sessions and preserves legacy pin suppression', () => {
-    assert.strictEqual(initialMode(false), STREAM_AUDIO_MODE.FLOAT32_PCM);
-    assert.strictEqual(shouldSendConfig(false, false, DEFAULT_CLEANUP_PREFERENCES), false);
-    assert.strictEqual(shouldSendConfig(true, false, DEFAULT_CLEANUP_PREFERENCES), true);
-    assert.strictEqual(shouldSendConfig(true, true, DEFAULT_CLEANUP_PREFERENCES), false);
-    assert.strictEqual(
-      shouldSendConfig(false, true, {
-        styling: 'formal',
-        structure: 'serverDefault',
-        context: 'email',
-      }),
-      false,
-    );
+  it('starts in Float32 without CONFIG when AAC is off or the session is legacy-pinned', () => {
+    for (const [aacEnabled, legacyPinned] of [[false, false], [true, true], [false, true]]) {
+      const configSent = shouldSendConfig(aacEnabled, legacyPinned);
+      assert.strictEqual(configSent, false);
+      assert.strictEqual(initialMode(configSent), STREAM_AUDIO_MODE.FLOAT32_PCM);
+    }
+    const configSent = shouldSendConfig(true, false);
+    assert.strictEqual(configSent, true);
+    assert.strictEqual(initialMode(configSent), null);
   });
 
   it('accepts only a matching v2 AAC CONFIG_ACK', () => {
     assert.deepStrictEqual(
-      decisionForServerMessage('{"type":"CONFIG_ACK","format":"aac-m4a","protocol":2}', true),
+      decisionForServerMessage('{"type":"CONFIG_ACK","format":"aac-m4a","protocol":2}'),
       { kind: STREAM_NEGOTIATION_DECISION.SELECT, mode: STREAM_AUDIO_MODE.AAC_M4A },
     );
     assert.deepStrictEqual(
-      decisionForServerMessage('{"type":"CONFIG_ACK","format":"f32le","protocol":2}', true),
+      decisionForServerMessage('{"type":"CONFIG_ACK","format":"f32le","protocol":2}'),
       { kind: STREAM_NEGOTIATION_DECISION.WAIT },
     );
     assert.deepStrictEqual(
-      decisionForServerMessage('{"type":"CONFIG_ACK","format":"aac-m4a","protocol":1}', true),
+      decisionForServerMessage('{"type":"CONFIG_ACK","format":"aac-m4a","protocol":1}'),
       { kind: STREAM_NEGOTIATION_DECISION.WAIT },
     );
   });
 
-  it('accepts a matching v2 PCM CONFIG_ACK for cleanup-only negotiation', () => {
+  it('ignores extra legacy cleanup fields on an otherwise matching AAC ACK', () => {
     assert.deepStrictEqual(
-      decisionForServerMessage('{"type":"CONFIG_ACK","format":"f32le","protocol":2}', false),
-      { kind: STREAM_NEGOTIATION_DECISION.SELECT, mode: STREAM_AUDIO_MODE.FLOAT32_PCM },
+      decisionForServerMessage('{"type":"CONFIG_ACK","format":"aac-m4a","protocol":2,"cleanup_context":"email"}'),
+      { kind: STREAM_NEGOTIATION_DECISION.SELECT, mode: STREAM_AUDIO_MODE.AAC_M4A },
     );
   });
 
   it('waits for mismatched or incomplete CONFIG_ACK fields', () => {
     for (const text of [
-      '{"type":"CONFIG_ACK","format":"aac-m4a","protocol":2}',
+      '{"type":"CONFIG_ACK","format":"pcm16","protocol":2}',
       '{"type":"CONFIG_ACK","format":"f32le","protocol":1}',
       '{"type":"CONFIG_ACK","protocol":2}',
-      '{"type":"CONFIG_ACK","format":"f32le"}',
+      '{"type":"CONFIG_ACK","format":"aac-m4a"}',
     ]) {
       assert.deepStrictEqual(
-        decisionForServerMessage(text, false),
+        decisionForServerMessage(text),
         { kind: STREAM_NEGOTIATION_DECISION.WAIT },
       );
     }
@@ -126,7 +81,6 @@ describe('stream format negotiation', () => {
   it('falls back in place and pins the session on server error frames', () => {
     const errorDecision = decisionForServerMessage(
       '{"type":"error","message":"unsupported format"}',
-      true,
       true,
     );
     assert.deepStrictEqual(
@@ -138,7 +92,7 @@ describe('stream format negotiation', () => {
       },
     );
     assert.strictEqual(
-      shouldSendConfig(true, errorDecision.pinsSessionLegacy, DEFAULT_CLEANUP_PREFERENCES),
+      shouldSendConfig(true, errorDecision.pinsSessionLegacy),
       false,
     );
   });
@@ -147,7 +101,6 @@ describe('stream format negotiation', () => {
     const serverCommittedMode = STREAM_AUDIO_FORMAT.AAC_M4A;
     const lateAckDecision = decisionForServerMessage(
       '{"type":"CONFIG_ACK","format":"aac-m4a","protocol":2}',
-      true,
       true,
     );
 
@@ -160,7 +113,7 @@ describe('stream format negotiation', () => {
     assert.strictEqual(lateAckDecision.pinsSessionLegacy, true);
     assert.strictEqual(Object.hasOwn(lateAckDecision, 'mode'), false);
     assert.strictEqual(
-      shouldSendConfig(true, lateAckDecision.pinsSessionLegacy, DEFAULT_CLEANUP_PREFERENCES),
+      shouldSendConfig(true, lateAckDecision.pinsSessionLegacy),
       false,
     );
     assert.notStrictEqual(
@@ -171,11 +124,11 @@ describe('stream format negotiation', () => {
 
   it('keeps waiting for other messages before the negotiation deadline', () => {
     assert.deepStrictEqual(
-      decisionForServerMessage('{"type":"PONG"}', true),
+      decisionForServerMessage('{"type":"PONG"}'),
       { kind: STREAM_NEGOTIATION_DECISION.WAIT },
     );
     assert.deepStrictEqual(
-      decisionForServerMessage('not-json', true),
+      decisionForServerMessage('not-json'),
       { kind: STREAM_NEGOTIATION_DECISION.WAIT },
     );
   });

@@ -986,9 +986,6 @@ class KeyboardViewController: UIInputViewController {
             panel.onVADSilenceFilteringChange = { enabled in
                 SharedConfig.setVADSilenceFilteringEnabled(enabled)
             }
-            panel.onLLMCleanupPreferencesChange = { preferences in
-                SharedConfig.setLLMCleanupPreferences(preferences)
-            }
             panel.onTraceExport = { [weak self, weak panel] in
                 guard let self, let panel else { return }
                 self.beginTraceExport(on: panel)
@@ -1066,8 +1063,7 @@ class KeyboardViewController: UIInputViewController {
             activeLanguage: settingsCache.language,
             activeVADSource: SharedConfig.vadSource(),
             trimTrailingSilenceOnStopEnabled: SharedConfig.trimTrailingSilenceOnStopEnabled(),
-            vadSilenceFilteringEnabled: SharedConfig.vadSilenceFilteringEnabled(),
-            cleanupPreferences: SharedConfig.llmCleanupPreferences()
+            vadSilenceFilteringEnabled: SharedConfig.vadSilenceFilteringEnabled()
         )
     }
 

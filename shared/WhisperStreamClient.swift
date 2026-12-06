@@ -98,7 +98,6 @@ actor WhisperStreamClient {
     private let sessionID: UUID
     private let aacEnabled: Bool
     private let aacSourceSampleRate: Int
-    private let cleanupPreferences: LLMCleanupPreferences
     /// Survives reconnects for this client/session after an ambiguous timeout or CONFIG error.
     private var sessionLegacyPinned = false
 
@@ -141,14 +140,12 @@ actor WhisperStreamClient {
         baseURL: String,
         dictationID: UUID,
         aacEnabled: Bool,
-        aacSourceSampleRate: Int,
-        cleanupPreferences: LLMCleanupPreferences
+        aacSourceSampleRate: Int
     ) {
         self.dictationID = dictationID.uuidString
         self.sessionID = dictationID
         self.aacEnabled = aacEnabled
         self.aacSourceSampleRate = aacSourceSampleRate
-        self.cleanupPreferences = cleanupPreferences
         var urlString = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
         // Rewrite scheme: http → ws, https → wss
@@ -269,14 +266,11 @@ actor WhisperStreamClient {
         let handshakeDeadline = Date().addingTimeInterval(timeout)
         let shouldSendConfig = StreamFormatNegotiation.shouldSendConfig(
             aacEnabled: aacEnabled,
-            sessionLegacyPinned: sessionLegacyPinned,
-            cleanupPreferences: cleanupPreferences)
+            sessionLegacyPinned: sessionLegacyPinned)
         let configMessage: String?
         if shouldSendConfig {
             guard let message = StreamFormatNegotiation.configMessage(
-                sampleRate: aacSourceSampleRate,
-                aacEnabled: aacEnabled,
-                cleanupPreferences: cleanupPreferences) else {
+                sampleRate: aacSourceSampleRate) else {
                 throw StreamFormatNegotiationError.unsupportedSourceSampleRate(aacSourceSampleRate)
             }
             configMessage = message
@@ -759,23 +753,15 @@ actor WhisperStreamClient {
         let deadlineExpired = negotiationDeadline.map { $0.timeIntervalSinceNow <= 0 } ?? false
         switch StreamFormatNegotiation.decision(
             forServerMessage: text,
-            aacEnabled: aacEnabled,
             deadlineExpired: deadlineExpired) {
         case .wait:
             return true
-        case .select(.aacM4A):
+        case .selectAAC:
             negotiatedAudioMode = .aacM4A
             negotiationDeadline = nil
             FileLogger.shared.info(.network, "Stream: AAC format accepted", payload: [
                 "jobId": dictationID,
                 "sampleRate": aacSourceSampleRate
-            ])
-            return true
-        case .select(.float32PCM):
-            negotiatedAudioMode = .float32PCM
-            negotiationDeadline = nil
-            FileLogger.shared.info(.network, "Stream: AAC disabled; using Float32", payload: [
-                "jobId": dictationID
             ])
             return true
         case .fallbackInPlaceAndPinLegacy:

@@ -70,9 +70,6 @@ class AppSettings: ObservableObject {
     @Published var autocorrectOnSpaceEnabled: Bool = true
     @Published var dictationMode: SharedConfig.DictationMode = .batch
     @Published var unifiedStreamServerBaseURL: String = SharedConfig.Defaults.unifiedStreamServerBaseURLDefault
-    @Published var llmCleanupStyling: LLMCleanupStyling = SharedConfig.Defaults.llmCleanupStylingDefault
-    @Published var llmCleanupStructure: LLMCleanupStructure = SharedConfig.Defaults.llmCleanupStructureDefault
-    @Published var llmCleanupContext: LLMCleanupContext = SharedConfig.Defaults.llmCleanupContextDefault
     @Published var verboseLogging: Bool = SharedConfig.Defaults.verboseLoggingDefault
     @Published var hapticsEnabled: Bool = SharedConfig.Defaults.hapticsEnabledDefault
     @Published var keyboardLanguage: KeyboardLanguage = SharedConfig.Defaults.keyboardLanguageDefault
@@ -105,7 +102,6 @@ class AppSettings: ObservableObject {
 
     private var appGroupDefaults: UserDefaults?
     private var cancellables = Set<AnyCancellable>()
-    private var refreshingLLMCleanupPreferences = false
     private var refreshingTrimTrailingSilenceOnStopEnabled = false
     private var refreshingVADSilenceFilteringSettings = false
     private var chunkSplitterSilenceOverridePresent = false
@@ -123,9 +119,6 @@ class AppSettings: ObservableObject {
         autocorrectOnSpaceEnabled = SharedConfig.autocorrectOnSpaceEnabled()
         dictationMode = SharedConfig.dictationMode()
         unifiedStreamServerBaseURL = SharedConfig.unifiedStreamServerBaseURL()
-        llmCleanupStyling = SharedConfig.llmCleanupStyling()
-        llmCleanupStructure = SharedConfig.llmCleanupStructure()
-        llmCleanupContext = SharedConfig.llmCleanupContext()
         verboseLogging = SharedConfig.verboseLoggingEnabled()
         hapticsEnabled = SharedConfig.hapticsEnabled()
         keyboardLanguage = SharedConfig.keyboardLanguage()
@@ -186,18 +179,6 @@ class AppSettings: ObservableObject {
         }.store(in: &cancellables)
         $unifiedStreamServerBaseURL.dropFirst().sink { [weak self] newValue in
             self?.saveUnifiedStreamServerBaseURL(newValue)
-        }.store(in: &cancellables)
-        $llmCleanupStyling.dropFirst().sink { [weak self] newValue in
-            guard let self, !self.refreshingLLMCleanupPreferences else { return }
-            self.saveLLMCleanupStyling(newValue)
-        }.store(in: &cancellables)
-        $llmCleanupStructure.dropFirst().sink { [weak self] newValue in
-            guard let self, !self.refreshingLLMCleanupPreferences else { return }
-            self.saveLLMCleanupStructure(newValue)
-        }.store(in: &cancellables)
-        $llmCleanupContext.dropFirst().sink { [weak self] newValue in
-            guard let self, !self.refreshingLLMCleanupPreferences else { return }
-            self.saveLLMCleanupContext(newValue)
         }.store(in: &cancellables)
         $verboseLogging.dropFirst().sink { [weak self] newValue in
             FileLogger.shared.info(.settings, "saving verboseLogging",
@@ -311,14 +292,6 @@ class AppSettings: ObservableObject {
         saveToAppGroup()
     }
 
-    func refreshLLMCleanupPreferences() {
-        refreshingLLMCleanupPreferences = true
-        defer { refreshingLLMCleanupPreferences = false }
-        llmCleanupStyling = SharedConfig.llmCleanupStyling()
-        llmCleanupStructure = SharedConfig.llmCleanupStructure()
-        llmCleanupContext = SharedConfig.llmCleanupContext()
-    }
-
     func refreshTrimTrailingSilenceOnStopEnabled() {
         let sharedValue = SharedConfig.trimTrailingSilenceOnStopEnabled()
         guard trimTrailingSilenceOnStopEnabled != sharedValue else { return }
@@ -417,9 +390,6 @@ class AppSettings: ObservableObject {
         appGroupDefaults?.set(autocorrectOnSpaceEnabled, forKey: SharedConfig.Defaults.autocorrectOnSpaceEnabledKey)
         appGroupDefaults?.set(dictationMode.rawValue, forKey: SharedConfig.Defaults.dictationModeKey)
         saveUnifiedStreamServerBaseURL(unifiedStreamServerBaseURL)
-        appGroupDefaults?.set(llmCleanupStyling.rawValue, forKey: SharedConfig.Defaults.llmCleanupStylingKey)
-        appGroupDefaults?.set(llmCleanupStructure.rawValue, forKey: SharedConfig.Defaults.llmCleanupStructureKey)
-        appGroupDefaults?.set(llmCleanupContext.rawValue, forKey: SharedConfig.Defaults.llmCleanupContextKey)
         appGroupDefaults?.set(verboseLogging, forKey: SharedConfig.Defaults.verboseLoggingKey)
         appGroupDefaults?.set(hapticsEnabled, forKey: SharedConfig.Defaults.hapticsEnabledKey)
         appGroupDefaults?.set(keyboardLanguage.rawValue, forKey: SharedConfig.Defaults.keyboardLanguageKey)
@@ -499,21 +469,6 @@ class AppSettings: ObservableObject {
 
     private func saveUnifiedStreamServerBaseURL(_ url: String) {
         appGroupDefaults?.set(url, forKey: SharedConfig.Defaults.unifiedStreamServerBaseURLKey)
-        postSettingsChanged()
-    }
-
-    private func saveLLMCleanupStyling(_ styling: LLMCleanupStyling) {
-        appGroupDefaults?.set(styling.rawValue, forKey: SharedConfig.Defaults.llmCleanupStylingKey)
-        postSettingsChanged()
-    }
-
-    private func saveLLMCleanupStructure(_ structure: LLMCleanupStructure) {
-        appGroupDefaults?.set(structure.rawValue, forKey: SharedConfig.Defaults.llmCleanupStructureKey)
-        postSettingsChanged()
-    }
-
-    private func saveLLMCleanupContext(_ context: LLMCleanupContext) {
-        appGroupDefaults?.set(context.rawValue, forKey: SharedConfig.Defaults.llmCleanupContextKey)
         postSettingsChanged()
     }
 
@@ -698,9 +653,6 @@ class AppSettings: ObservableObject {
         dictationMode = .batch
         unifiedStreamServerBaseURL = SharedConfig.Defaults.unifiedStreamServerBaseURLDefault
         saveUnifiedStreamServerBaseURL(unifiedStreamServerBaseURL)
-        llmCleanupStyling = SharedConfig.Defaults.llmCleanupStylingDefault
-        llmCleanupStructure = SharedConfig.Defaults.llmCleanupStructureDefault
-        llmCleanupContext = SharedConfig.Defaults.llmCleanupContextDefault
         verboseLogging = SharedConfig.Defaults.verboseLoggingDefault
         hapticsEnabled = SharedConfig.Defaults.hapticsEnabledDefault
         keyboardLanguage = SharedConfig.Defaults.keyboardLanguageDefault

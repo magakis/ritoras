@@ -105,7 +105,6 @@ protocol WhisperBackgroundSubmitter: Sendable {
         serverURL: String,
         jobId: UUID,
         language: String?,
-        cleanupPreferences: LLMCleanupPreferences,
         onDurableAcceptance: (@MainActor @Sendable (UUID, String, String) -> Void)?
     ) async throws -> AsyncSubmitResponse
 }
@@ -465,8 +464,6 @@ enum WhisperClient {
     ///   - serverURL:     The target server base URL.
     ///   - correlationId: Optional UUID to correlate this request across processes.
     ///   - language:      Optional ISO-639-1 language code sent as a form field.
-    ///   - cleanupPreferences: Per-request LLM cleanup preferences; server-default
-    ///     axes are omitted.
     ///   - recordingDurationSeconds: Recorded audio duration used to scale the request timeout.
     /// - Returns: The transcribed text string.
     /// - Throws: `WhisperError` if the single server attempt fails.
@@ -475,7 +472,6 @@ enum WhisperClient {
         serverURL: String,
         correlationId: UUID? = nil,
         language: String? = nil,
-        cleanupPreferences: LLMCleanupPreferences,
         recordingDurationSeconds: TimeInterval = 0,
         timeout: TimeInterval = SharedConfig.Defaults.timeoutSeconds
     ) async throws -> String {
@@ -486,8 +482,7 @@ enum WhisperClient {
             bodyFileURL = try await buildBodyFileOffMain(
                 audioURL: audioURL,
                 boundary: boundary,
-                language: language,
-                cleanupPreferences: cleanupPreferences
+                language: language
             )
             let bodyBytes = (try? FileManager.default.attributesOfItem(atPath: bodyFileURL.path)[.size] as? Int64).map(Int.init) ?? 0
             FileLogger.shared.debug(.transcription, "multipart body build", payload: [
@@ -532,7 +527,6 @@ enum WhisperClient {
         onEvent: (@MainActor (TranscriptionEvent) -> Void)? = nil,
         backgroundSubmitter: (any WhisperBackgroundSubmitter)? = nil,
         language: String? = nil,
-        cleanupPreferences: LLMCleanupPreferences,
         onDurableAcceptance: (@MainActor @Sendable (UUID, String, String) -> Void)? = nil,
         recordingDurationSeconds: TimeInterval = 0
     ) async throws -> String {
@@ -552,7 +546,6 @@ enum WhisperClient {
                 correlationId: correlationId, preferredServer: serverURL,
                 onServerSelected: onServerSelected, onEvent: onEvent,
                 backgroundSubmitter: backgroundSubmitter, language: language,
-                cleanupPreferences: cleanupPreferences,
                 onDurableAcceptance: onDurableAcceptance,
                 recordingDurationSeconds: recordingDurationSeconds)
         } catch WhisperError.asyncUnsupported {
@@ -566,7 +559,6 @@ enum WhisperClient {
                 serverURL: serverURL,
                 correlationId: correlationId,
                 language: language,
-                cleanupPreferences: cleanupPreferences,
                 recordingDurationSeconds: recordingDurationSeconds,
                 timeout: config.timeoutSeconds)
         }
@@ -1534,7 +1526,6 @@ enum WhisperClient {
     ///   - preferredServer: Optional pre-selected server URL to use without probing.
     ///   - onServerSelected: Optional main-actor callback when the actual server is resolved.
     ///   - language:        Optional ISO-639-1 language code sent as a form field.
-    ///   - cleanupPreferences: LLM cleanup choices to include in multipart requests.
     ///   - recordingDurationSeconds: Recorded audio duration used to scale timeouts.
     /// - Returns: The transcribed text string.
     /// - Throws: `WhisperError.asyncUnsupported` if the server lacks /transcriptions;
@@ -1549,7 +1540,6 @@ enum WhisperClient {
         onEvent: (@MainActor (TranscriptionEvent) -> Void)? = nil,
         backgroundSubmitter: (any WhisperBackgroundSubmitter)? = nil,
         language: String? = nil,
-        cleanupPreferences: LLMCleanupPreferences,
         onDurableAcceptance: (@MainActor @Sendable (UUID, String, String) -> Void)? = nil,
         recordingDurationSeconds: TimeInterval = 0
     ) async throws -> String {
@@ -1593,8 +1583,7 @@ enum WhisperClient {
                 let preparedBodyFileURL = try await buildBodyFileOffMain(
                     audioURL: audioURL,
                     boundary: boundary,
-                    language: language,
-                    cleanupPreferences: cleanupPreferences
+                    language: language
                 )
                 bodyFileURL = preparedBodyFileURL
                 let bodyBytes = (try? FileManager.default.attributesOfItem(atPath: preparedBodyFileURL.path)[.size] as? Int64).map(Int.init) ?? 0
@@ -1633,7 +1622,6 @@ enum WhisperClient {
                 serverURL: serverURL,
                 jobId: jobId,
                 language: language,
-                cleanupPreferences: cleanupPreferences,
                 onDurableAcceptance: onDurableAcceptance)
         } else {
             guard let bodyFileURL else { throw WhisperError.noResponse }
@@ -1926,8 +1914,7 @@ enum WhisperClient {
     private static func buildBodyFileOffMain(
         audioURL: URL,
         boundary: String,
-        language: String?,
-        cleanupPreferences: LLMCleanupPreferences
+        language: String?
     ) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -1942,7 +1929,6 @@ enum WhisperClient {
                         mimeType: mimeType,
                         filename: filename,
                         language: language,
-                        cleanupPreferences: cleanupPreferences,
                         to: tempURL
                     )
                     continuation.resume(returning: tempURL)
@@ -1960,8 +1946,7 @@ enum WhisperClient {
     static func writeMultipartBody(
         audioFile: URL,
         destination: URL,
-        language: String?,
-        cleanupPreferences: LLMCleanupPreferences
+        language: String?
     ) throws -> String {
         let boundary = "Boundary-\(UUID().uuidString)"
         let ext = audioFile.pathExtension.lowercased()
@@ -1972,7 +1957,6 @@ enum WhisperClient {
             mimeType: mimeType,
             filename: filename,
             language: language,
-            cleanupPreferences: cleanupPreferences,
             to: destination
         )
         return boundary
@@ -1985,7 +1969,6 @@ enum WhisperClient {
         mimeType: String,
         filename: String,
         language: String?,
-        cleanupPreferences: LLMCleanupPreferences,
         to tempURL: URL
     ) throws {
         guard let outputStream = OutputStream(url: tempURL, append: false) else {
@@ -2053,14 +2036,6 @@ enum WhisperClient {
         // Optional language form field (ISO-639-1) — appended only when provided.
         if let language {
             try writeTextFormField(named: "language", value: language)
-        }
-
-        var cleanupFields: [(String, String)] = []
-        cleanupPreferences.forEachWireField { name, value in
-            cleanupFields.append((name, value))
-        }
-        for (name, value) in cleanupFields {
-            try writeTextFormField(named: name, value: value)
         }
 
         // Closing boundary

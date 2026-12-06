@@ -39,7 +39,6 @@ struct SettingsView: View {
             serverSection
             apiKeySection
             dictationSection
-            cleanupSection
             audioSection
             keyboardSection
             serverSuggestionsSection
@@ -50,12 +49,10 @@ struct SettingsView: View {
         }
         .navigationTitle("Ritoras Settings")
         .onAppear {
-            settings.refreshLLMCleanupPreferences()
             settings.refreshServerCapabilityBadges()
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                settings.refreshLLMCleanupPreferences()
                 settings.refreshServerCapabilityBadges()
             }
         }
@@ -233,32 +230,6 @@ struct SettingsView: View {
                     + "Stream transcribes live as you pause — faster feedback, "
                     + "needs a stable connection. Streaming settings only affect Stream mode."
             )
-        }
-    }
-
-    // MARK: - LLM Cleanup Section
-
-    private var cleanupSection: some View {
-        Section {
-            Picker("Styling", selection: $settings.llmCleanupStyling) {
-                ForEach(LLMCleanupStyling.allCases, id: \.self) { styling in
-                    Text(styling.displayName).tag(styling)
-                }
-            }
-            Picker("Structure", selection: $settings.llmCleanupStructure) {
-                ForEach(LLMCleanupStructure.allCases, id: \.self) { structure in
-                    Text(structure.displayName).tag(structure)
-                }
-            }
-            Picker("Context", selection: $settings.llmCleanupContext) {
-                ForEach(LLMCleanupContext.allCases, id: \.self) { context in
-                    Text(context.displayName).tag(context)
-                }
-            }
-        } header: {
-            Text("LLM Cleanup")
-        } footer: {
-            Text("Server default leaves each cleanup choice to the server.")
         }
     }
 

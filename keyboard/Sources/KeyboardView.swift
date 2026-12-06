@@ -1306,16 +1306,14 @@ class KeyboardView: UIView {
         activeLanguage: KeyboardLanguage,
         activeVADSource: VADSource,
         trimTrailingSilenceOnStopEnabled: Bool,
-        vadSilenceFilteringEnabled: Bool,
-        cleanupPreferences: LLMCleanupPreferences
+        vadSilenceFilteringEnabled: Bool
     ) {
         let panel = settingsPanel
         panel.show(
             activeLanguage: activeLanguage,
             activeVADSource: activeVADSource,
             trimTrailingSilenceOnStopEnabled: trimTrailingSilenceOnStopEnabled,
-            vadSilenceFilteringEnabled: vadSilenceFilteringEnabled,
-            cleanupPreferences: cleanupPreferences
+            vadSilenceFilteringEnabled: vadSilenceFilteringEnabled
         )
         bringSubviewToFront(panel)
     }
