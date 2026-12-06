@@ -30,6 +30,7 @@ import {
   makeStateEvent,
   makeSuggestionEvent,
   readCompleteTraceLines,
+  traceRecordMatchesSession,
 } from '../lib/keystroke-trace.mjs';
 
 function temporaryTraceDirectory(testContext) {
@@ -39,6 +40,38 @@ function temporaryTraceDirectory(testContext) {
 }
 
 describe('keystroke trace core mirror', () => {
+  it('exports only rows with their own exact session ID after the start marker is gone', () => {
+    const appearanceID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const otherAppearanceID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const dictationID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const otherDictationID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const timestamp = '2026-12-06T12:00:00.000Z';
+    const key = makeKeyEvent({ action: 'insert', keyValue: 'a', epoch: 1 });
+    const redacted = makeKeyEvent({ action: 'redacted', epoch: 1 });
+    const rotated = [
+      encodeTraceRecord(key, timestamp),
+      encodeTraceRecord(key, timestamp, { appearanceID, dictationID }),
+      encodeTraceRecord(key, timestamp, { appearanceID, dictationID: otherDictationID }),
+    ];
+    const live = [
+      encodeTraceRecord(key, timestamp, { appearanceID }),
+      encodeTraceRecord(key, timestamp, { appearanceID: otherAppearanceID }),
+      encodeTraceRecord(redacted, timestamp, { appearanceID, dictationID }),
+      encodeTraceRecord(makeMetaEvent({ action: 'sessionEnded', sessionID: appearanceID }), timestamp, { appearanceID }),
+      encodeTraceRecord(makeMetaEvent({ action: 'sessionStarted', sessionID: dictationID }), timestamp),
+    ];
+    const records = [...rotated, ...live].map((line) => JSON.parse(line));
+    const select = (kind, id) => records.filter((row) => traceRecordMatchesSession(row, { kind, id }));
+    assert.deepEqual(select('dictation', dictationID), [records[1], records[5]]);
+    assert.deepEqual(select('keyboardAppearance', appearanceID), [
+      records[1], records[2], records[3], records[5], records[6],
+    ]);
+    assert.deepEqual(records[0], { schemaVersion: TRACE_SCHEMA_VERSION, timestamp, event: key });
+    assert.deepEqual(records[1].event, key);
+    assert.equal(records[1].dictationID, dictationID.toUpperCase());
+    assert.deepEqual(records[5].event.payload, { action: 'redacted', epoch: 1 });
+  });
+
   it('evicts oldest complete lines without exceeding the fixed ring capacity', () => {
     assert.throws(
       () => new TraceByteRing(TRACE_RING_CAPACITY_BYTES + 1),

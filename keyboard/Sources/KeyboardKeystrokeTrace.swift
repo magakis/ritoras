@@ -160,12 +160,13 @@ final class KeyboardKeystrokeTrace {
 
     func append(
         _ event: KeystrokeTraceEvent,
+        attribution: KeystrokeTraceAttribution,
         flushAt boundary: KeystrokeTraceFlushBoundary? = nil
     ) {
         guard isCaptureActive, let recorder else { return }
 
         do {
-            let result = try recorder.append(event)
+            let result = try recorder.append(event, attribution: attribution)
             switch result {
             case let .appended(_, _, shouldFlushAtHighWaterMark):
                 if shouldFlushAtHighWaterMark {

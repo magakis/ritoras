@@ -138,6 +138,51 @@ enum KeystrokeTraceFileStore {
         }
     }
 
+    /// Returns retained, validated NDJSON in segment order; empty means no exact matches.
+    static func exportTrace(for session: KeystrokeTraceSession) throws -> Data {
+        try queue.sync {
+            let directoryURL = try storeDirectoryURL()
+            let state = try loadReceiverState(in: directoryURL)
+            if state.pendingDeletion {
+                let recorder = try Self.recorder ?? KeystrokeTraceRecorder(directoryURL: directoryURL)
+                _ = try recoverPendingOperations(state, in: directoryURL, recorder: recorder)
+            }
+
+            var result = Data()
+            let decoder = JSONDecoder()
+            let capacity = KeystrokeTraceSchema.segmentCapacityBytes
+            for fileName in fileNames {
+                let url = directoryURL.appendingPathComponent(fileName)
+                guard FileManager.default.fileExists(atPath: url.path) else { continue }
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                let data = try handle.read(upToCount: capacity + 1) ?? Data()
+                guard data.count <= capacity else {
+                    throw KeystrokeTraceFileStoreError.oversizedSegment(fileName)
+                }
+
+                var lineStart = data.startIndex
+                for index in data.indices where data[index] == 0x0A {
+                    let line = data[lineStart..<index]
+                    let record: KeystrokeTraceRecord
+                    do {
+                        record = try decoder.decode(KeystrokeTraceRecord.self, from: line)
+                    } catch {
+                        throw KeystrokeTraceFileStoreError.corruptSegment(fileName, error)
+                    }
+                    guard record.schemaVersion == KeystrokeTraceRecord.currentSchemaVersion else {
+                        throw KeystrokeTraceFileStoreError.unsupportedSegmentSchema(fileName)
+                    }
+                    if record.matches(session) {
+                        result.append(contentsOf: data[lineStart...index])
+                    }
+                    lineStart = data.index(after: index)
+                }
+            }
+            return result
+        }
+    }
+
     static func receive(bodyData: Data) -> KeystrokeTraceReceiveResult {
         queue.sync {
             receiveUnlocked(bodyData: bodyData)
@@ -620,6 +665,9 @@ private enum KeystrokeTraceFileStoreError: LocalizedError {
     case invalidReceiverState(URL, Error?)
     case statePersistenceFailed(URL, Error)
     case epochExhausted
+    case oversizedSegment(String)
+    case corruptSegment(String, Error)
+    case unsupportedSegmentSchema(String)
 
     var errorDescription: String? {
         switch self {
@@ -633,6 +681,12 @@ private enum KeystrokeTraceFileStoreError: LocalizedError {
             return "Could not save trace receiver state at \(url.path): \(error.localizedDescription)"
         case .epochExhausted:
             return "The keystroke trace delete epoch cannot be incremented."
+        case let .oversizedSegment(fileName):
+            return "Keystroke trace segment \(fileName) exceeds the storage limit."
+        case let .corruptSegment(fileName, error):
+            return "Keystroke trace segment \(fileName) contains an invalid record: \(error.localizedDescription)"
+        case let .unsupportedSegmentSchema(fileName):
+            return "Keystroke trace segment \(fileName) has an unsupported schema version."
         }
     }
 }

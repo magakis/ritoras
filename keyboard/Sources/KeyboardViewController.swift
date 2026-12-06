@@ -144,42 +144,68 @@ class KeyboardViewController: UIInputViewController {
         return isSecure
     }
 
-    private func startKeystrokeTraceCapture() {
+    private var traceAttribution: KeystrokeTraceAttribution {
+        guard let keyboardAppearanceID else { return .unscoped }
+        return .init(appearanceID: keyboardAppearanceID, dictationID: tracePendingDictationID)
+    }
+
+    private func appendTrace(
+        _ event: KeystrokeTraceEvent,
+        attribution: KeystrokeTraceAttribution? = nil,
+        flushAt boundary: KeystrokeTraceFlushBoundary? = nil
+    ) {
+        let captured = attribution ?? traceAttribution
+        // A callback from a previous appearance can still run after capture restarts.
+        let current = captured.appearanceID == nil || captured.appearanceID == keyboardAppearanceID
+        keystrokeTrace.append(event, attribution: current ? captured : .unscoped, flushAt: boundary)
+    }
+
+    private func recordTraceAppearance(_ action: KeystrokeTraceMetaAction, id: UUID) {
+        appendTrace(.meta(.init(action: action, sessionID: id.uuidString)),
+                    attribution: .init(appearanceID: id))
+    }
+
+    private func startKeystrokeTraceCapture(startingAppearanceID: UUID?) {
         if keystrokeTrace.startCapture() {
             traceRecordedPredictionStackLoaded = false
             traceRecordedTrigramLoaded = false
         }
-        recordPredictionStackLoadedForTraceIfNeeded()
-        recordTrigramLoadedForTraceIfNeeded()
+        if let startingAppearanceID {
+            recordTraceAppearance(.sessionStarted, id: startingAppearanceID)
+        }
+        recordPredictionStackLoadedForTraceIfNeeded(attribution: traceAttribution)
+        recordTrigramLoadedForTraceIfNeeded(attribution: traceAttribution)
     }
 
-    private func recordPredictionStackLoadedForTraceIfNeeded() {
+    private func recordPredictionStackLoadedForTraceIfNeeded(
+        attribution: KeystrokeTraceAttribution = .unscoped
+    ) {
         guard !traceRecordedPredictionStackLoaded,
               SharedPredictionStack.shared.isReady,
               keystrokeTrace.isCapturing else { return }
         guard !traceInputIsSecure else {
-            appendTraceRedactionMarker()
+            appendTraceRedactionMarker(attribution: attribution)
             return
         }
-        keystrokeTrace.append(.state(KeystrokeTraceStateEvent(
+        appendTrace(.state(KeystrokeTraceStateEvent(
             action: .modelLoaded,
             model: "prediction-stack"
-        )))
+        )), attribution: attribution)
         traceRecordedPredictionStackLoaded = true
     }
 
-    private func recordTrigramLoadedForTraceIfNeeded() {
+    private func recordTrigramLoadedForTraceIfNeeded(attribution: KeystrokeTraceAttribution) {
         guard !traceRecordedTrigramLoaded,
               SharedPredictionStack.shared.isTrigramReady,
               keystrokeTrace.isCapturing else { return }
         guard !traceInputIsSecure else {
-            appendTraceRedactionMarker()
+            appendTraceRedactionMarker(attribution: attribution)
             return
         }
-        keystrokeTrace.append(.state(KeystrokeTraceStateEvent(
+        appendTrace(.state(KeystrokeTraceStateEvent(
             action: .modelLoaded,
             model: "trigram"
-        )))
+        )), attribution: attribution)
         traceRecordedTrigramLoaded = true
     }
 
@@ -193,7 +219,7 @@ class KeyboardViewController: UIInputViewController {
             appendTraceRedactionMarker()
             return
         }
-        keystrokeTrace.append(.state(KeystrokeTraceStateEvent(
+        appendTrace(.state(KeystrokeTraceStateEvent(
             action: action,
             epoch: keystrokeEpoch,
             reasonCode: reasonCode,
@@ -204,14 +230,15 @@ class KeyboardViewController: UIInputViewController {
 
     private func captureTraceSkip(
         _ skip: KeystrokeTraceDecisionSkip,
-        secureInputAvailable: Bool = true
+        secureInputAvailable: Bool = true,
+        attribution: KeystrokeTraceAttribution? = nil
     ) {
         let isSecure = secureInputAvailable ? traceInputIsSecure : lastTraceInputWasSecure
         if isSecure {
-            appendTraceRedactionMarker()
+            appendTraceRedactionMarker(attribution: attribution)
             return
         }
-        keystrokeTrace.append(.decision(.skip(skip)))
+        appendTrace(.decision(.skip(skip)), attribution: attribution)
     }
 
     private func captureTraceSkip(
@@ -223,7 +250,8 @@ class KeyboardViewController: UIInputViewController {
         typedLiteralRawLMLogProb: Double? = nil,
         typedLiteralLogProbMargin: Double? = nil,
         absoluteLogProbFloor: Double? = nil,
-        checkedWord: String? = nil
+        checkedWord: String? = nil,
+        attribution: KeystrokeTraceAttribution? = nil
     ) {
         captureTraceSkip(
             KeystrokeTraceDecisionSkip(
@@ -236,23 +264,29 @@ class KeyboardViewController: UIInputViewController {
                 absoluteLogProbFloor: absoluteLogProbFloor,
                 checkedWord: checkedWord
             ),
-            secureInputAvailable: secureInputAvailable
+            secureInputAvailable: secureInputAvailable,
+            attribution: attribution
         )
     }
 
-    private func captureTraceQueuedCorrection(_ queued: KeystrokeTraceDecisionQueued) {
+    private func captureTraceQueuedCorrection(
+        _ queued: KeystrokeTraceDecisionQueued,
+        attribution: KeystrokeTraceAttribution
+    ) {
         guard !traceInputIsSecure else {
-            appendTraceRedactionMarker()
+            appendTraceRedactionMarker(attribution: attribution)
             return
         }
-        keystrokeTrace.append(.decision(.queued(queued)))
+        appendTrace(.decision(.queued(queued)), attribution: attribution)
     }
 
     private func appendTraceRedactionMarker(
+        attribution: KeystrokeTraceAttribution? = nil,
         flushAt boundary: KeystrokeTraceFlushBoundary? = nil
     ) {
-        keystrokeTrace.append(
+        appendTrace(
             .key(KeystrokeTraceKeyEvent(action: .redacted, epoch: keystrokeEpoch)),
+            attribution: attribution,
             flushAt: boundary
         )
     }
@@ -291,7 +325,7 @@ class KeyboardViewController: UIInputViewController {
             deleteCount: deleteCount,
             liveContextSuffix: liveContextSuffix ?? contextBefore
         )
-        keystrokeTrace.append(.key(event), flushAt: boundary)
+        appendTrace(.key(event), flushAt: boundary)
     }
 
     /// Identifies the keyboard process across VC instances. Set once per process launch.
@@ -502,6 +536,7 @@ class KeyboardViewController: UIInputViewController {
     private var pendingRequestId: UUID? {
         get { UUID(uuidString: UserDefaults.standard.string(forKey: "ritoras_pending_id") ?? "") }
         set {
+            tracePendingDictationID = keyboardAppearanceID == nil ? nil : newValue
             completedResultAwaitingFocusID = nil
             if let newValue = newValue {
                 UserDefaults.standard.set(newValue.uuidString, forKey: "ritoras_pending_id")
@@ -542,7 +577,7 @@ class KeyboardViewController: UIInputViewController {
                 if ok {
                     self?.recordPredictionStackLoadedForTraceIfNeeded()
                 }
-                self?.scheduleSuggestionRefresh()
+                self?.scheduleSuggestionRefresh(attribution: .unscoped)
             }
         }
     }
@@ -642,7 +677,7 @@ class KeyboardViewController: UIInputViewController {
             guard let self = self else { return }
             DispatchQueue.main.async {
                 LearnedWordsStore.shared.absorbRemoteSnapshot()
-                self.scheduleSuggestionRefresh()
+                self.scheduleSuggestionRefresh(attribution: .unscoped)
             }
         }
         darwinKeyboardServicesPinChangedToken = DarwinNotifier.observe(
@@ -689,8 +724,8 @@ class KeyboardViewController: UIInputViewController {
 
         // Defensive: never resume in search mode after keyboard dismiss/reappear
         inputTarget = .hostApp
-        recordPredictionStackLoadedForTraceIfNeeded()
-        recordTrigramLoadedForTraceIfNeeded()
+        recordPredictionStackLoadedForTraceIfNeeded(attribution: traceAttribution)
+        recordTrigramLoadedForTraceIfNeeded(attribution: traceAttribution)
         if uiMode == .emojiSearch {
             keyboardView.emojiSearchOverlay.searchField.resignFirstResponder()
             uiMode = .emoji
@@ -718,16 +753,21 @@ class KeyboardViewController: UIInputViewController {
     }
 
     private var keyboardAppearanceID: UUID?
+    // A persisted pending request may outlive this appearance's ownership.
+    private var tracePendingDictationID: UUID?
+    private var synchronousSuggestionTraceAttribution: KeystrokeTraceAttribution?
 
     override func viewWillAppear(_ animated: Bool) {
+        var startingAppearanceID: UUID?
         if keyboardAppearanceID == nil {
             let id = UUID()
             keyboardAppearanceID = id
+            startingAppearanceID = id
             FileLogger.shared.info(.keyboard, "viewWillAppear",
                                    session: .init(id: id, lifecycle: .start(.keyboardAppearance)))
         }
         super.viewWillAppear(animated)
-        startKeystrokeTraceCapture()
+        startKeystrokeTraceCapture(startingAppearanceID: startingAppearanceID)
         installOrUpdateHeightConstraint()
         view.setNeedsLayout()
         view.layoutIfNeeded()
@@ -760,7 +800,7 @@ class KeyboardViewController: UIInputViewController {
                 if ok {
                     self?.recordPredictionStackLoadedForTraceIfNeeded()
                 }
-                self?.scheduleSuggestionRefresh()
+                self?.scheduleSuggestionRefresh(attribution: .unscoped)
             }
         }
         logSpellLanguageUnavailableIfNeeded()
@@ -820,9 +860,11 @@ class KeyboardViewController: UIInputViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         if let id = keyboardAppearanceID {
+            recordTraceAppearance(.sessionEnded, id: id)
             FileLogger.shared.info(.keyboard, "viewWillDisappear",
                                    session: .init(id: id, lifecycle: .end(.keyboardAppearance, outcome: nil)))
             keyboardAppearanceID = nil
+            tracePendingDictationID = nil
         }
         keystrokeTrace.stopCapture()
         shedPredictionEngine()
@@ -975,7 +1017,7 @@ class KeyboardViewController: UIInputViewController {
         // and come back when the new stack is ready.
         SharedPredictionStack.shared.switchLanguageIfNeeded(to: language) { [weak self] _ in
             DispatchQueue.main.async {
-                self?.scheduleSuggestionRefresh()
+                self?.scheduleSuggestionRefresh(attribution: .unscoped)
             }
         }
         FileLogger.shared.info(.keyboard, "keyboard language switched",
@@ -1638,6 +1680,7 @@ class KeyboardViewController: UIInputViewController {
             guard let fieldId = safeDocumentIdentifier(), fieldId != Self.noFieldDocumentId else {
                 if pendingRequestId == id {
                     completedResultAwaitingFocusID = id
+                    tracePendingDictationID = nil
                     waitTimer?.invalidate()
                     waitTimer = nil
                     serverPollWorkItem?.cancel()
@@ -2007,7 +2050,7 @@ class KeyboardViewController: UIInputViewController {
             let activeRevision = keyboardServicesSuggestionCoordinator.activeSnapshotRevision
             keyboardView?.setServerSuggestionSnapshotRevision(activeRevision)
             if activeRevision != nil, keyboardView?.window != nil {
-                scheduleSuggestionRefresh()
+                scheduleSuggestionRefresh(attribution: .unscoped)
             }
         }
         startKeyboardServicesSnapshotPolling()
@@ -2729,7 +2772,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
                     if ok {
                         self?.recordPredictionStackLoadedForTraceIfNeeded()
                     }
-                    self?.scheduleSuggestionRefresh()
+                    self?.scheduleSuggestionRefresh(attribution: .unscoped)
                 }
             }
         }
@@ -2817,11 +2860,19 @@ extension KeyboardViewController: KeyboardViewDelegate {
 
     /// Debounces keyboard-context refreshes so typing, host callbacks, and focus
     /// activation coalesce through the same local lookup and server dispatch path.
-    private func scheduleSuggestionRefresh(coalescing: TimeInterval = 0.03) {
+    private func scheduleSuggestionRefresh(
+        coalescing: TimeInterval = 0.03,
+        attribution: KeystrokeTraceAttribution? = nil
+    ) {
         suggestionRefreshWorkItem?.cancel()
+        let capturedAttribution = attribution ?? traceAttribution
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.lastSuggestionRefreshContextToken = self.keyboardContextToken(self.keyboardView)
+            // Only callbacks delivered inside this refresh have a known capture scope.
+            let previousAttribution = self.synchronousSuggestionTraceAttribution
+            self.synchronousSuggestionTraceAttribution = capturedAttribution
+            defer { self.synchronousSuggestionTraceAttribution = previousAttribution }
             self.keyboardView.refreshSuggestions()
         }
         suggestionRefreshWorkItem = workItem
@@ -2854,13 +2905,14 @@ extension KeyboardViewController: KeyboardViewDelegate {
     }
 
     func keyboardView(_ view: KeyboardView, didCaptureTrace event: KeystrokeTraceEvent) {
+        let attribution = synchronousSuggestionTraceAttribution ?? .unscoped
         guard !traceInputIsSecure else {
-            appendTraceRedactionMarker()
+            appendTraceRedactionMarker(attribution: attribution)
             return
         }
-        keystrokeTrace.append(event)
+        appendTrace(event, attribution: attribution)
         if case .suggestion = event {
-            recordTrigramLoadedForTraceIfNeeded()
+            recordTrigramLoadedForTraceIfNeeded(attribution: attribution)
         }
     }
 
@@ -3267,6 +3319,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         deferredKeystrokeWorkItem?.cancel()
         scheduledInlineVerdictIdentity = (typedWord, commitContextSuffix)
         let workGeneration = schedule.generation
+        let attribution = traceAttribution
         let workItem = DispatchWorkItem { [weak self, weak engine, workGate] in
             guard workGate.begin(generation: workGeneration) else { return }
             guard let self = self else { return }
@@ -3334,7 +3387,8 @@ extension KeyboardViewController: KeyboardViewDelegate {
                     decisionSkipReason: decisionSkipReason,
                     rawLMLogProb: rawLMLogProb,
                     conditionalLMLogProb: conditionalLMLogProb,
-                    typedLiteralRawLMLogProb: typedLiteralRawLMLogProb
+                    typedLiteralRawLMLogProb: typedLiteralRawLMLogProb,
+                    attribution: attribution
                 )
             }
 
@@ -3403,7 +3457,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
                         candidate: correction
                     )
                     DispatchQueue.main.async { [weak self] in
-                        self?.captureTraceQueuedCorrection(queued)
+                        self?.captureTraceQueuedCorrection(queued, attribution: attribution)
                     }
                     break
                 }
@@ -3411,7 +3465,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
                 if !retroactiveSkips.isEmpty {
                     DispatchQueue.main.async { [weak self] in
                         for skip in retroactiveSkips {
-                            self?.captureTraceSkip(skip)
+                            self?.captureTraceSkip(skip, attribution: attribution)
                         }
                     }
                 }
@@ -3424,7 +3478,8 @@ extension KeyboardViewController: KeyboardViewDelegate {
                             capturedDocId: capturedDocId,
                             capturedToken: capturedToken,
                             rawLMLogProb: correction.rawLMLogProb,
-                            typedLiteralRawLMLogProb: correction.typedLiteralRawLMLogProb
+                            typedLiteralRawLMLogProb: correction.typedLiteralRawLMLogProb,
+                            attribution: attribution
                         )
                     }
                 }
@@ -3435,7 +3490,8 @@ extension KeyboardViewController: KeyboardViewDelegate {
                             evaluated,
                             capturedEpoch: capturedEpoch,
                             capturedDocId: capturedDocId,
-                            capturedToken: capturedToken
+                            capturedToken: capturedToken,
+                            attribution: attribution
                         )
                     }
                 }
@@ -3561,7 +3617,8 @@ extension KeyboardViewController: KeyboardViewDelegate {
         decisionSkipReason: KeystrokeTraceDecisionSkip?,
         rawLMLogProb: Double?,
         conditionalLMLogProb: Double?,
-        typedLiteralRawLMLogProb: Double?
+        typedLiteralRawLMLogProb: Double?,
+        attribution: KeystrokeTraceAttribution
     ) {
         var correctionApplied = false
         defer {
@@ -3579,14 +3636,14 @@ extension KeyboardViewController: KeyboardViewDelegate {
         // the textDocumentProxy is dead — reading it in the guards below
         // would crash with SIGSEGV.
         if self.view.window == nil {
-            captureTraceSkip(.deferredApplyKeyboardNotLive, secureInputAvailable: false)
+            captureTraceSkip(.deferredApplyKeyboardNotLive, secureInputAvailable: false, attribution: attribution)
             return
         }
 
         // Supersession guard (monotonic epoch): any text/selection/target
         // mutation since dispatch bumped keystrokeEpoch — the result is stale.
         guard keystrokeEpoch == capturedEpoch else {
-            captureTraceSkip(.deferredApplyEpochChanged)
+            captureTraceSkip(.deferredApplyEpochChanged, attribution: attribution)
             return
         }
 
@@ -3597,14 +3654,14 @@ extension KeyboardViewController: KeyboardViewDelegate {
                 liveDocumentId == nil || liveDocumentId == Self.noFieldDocumentId
                     ? .deferredApplyHostTargetGone
                     : .deferredApplyDocumentIdentityChanged
-            captureTraceSkip(reasonCode)
+            captureTraceSkip(reasonCode, attribution: attribution)
             return
         }
 
         // Content-hash guard: the live context must still match dispatch.
         let liveToken = keyboardContextToken(keyboardView)
         guard shouldApplyLookupResult(capturedToken: capturedToken, liveToken: liveToken) else {
-            captureTraceSkip(.deferredApplyContextTokenChanged)
+            captureTraceSkip(.deferredApplyContextTokenChanged, attribution: attribution)
             return
         }
 
@@ -3633,7 +3690,8 @@ extension KeyboardViewController: KeyboardViewDelegate {
                 reasonCode,
                 checkedWord: reasonCode == .deferredApplyLiveContextMismatch
                     ? typedWord
-                    : nil
+                    : nil,
+                attribution: attribution
             )
             return
         }
@@ -3659,10 +3717,10 @@ extension KeyboardViewController: KeyboardViewDelegate {
             correctionApplied = true
             lastAutoCorrection = (typed: typedWord, replacement: correction)
             if traceInputIsSecure {
-                appendTraceRedactionMarker()
+                appendTraceRedactionMarker(attribution: attribution)
             } else {
                 let afterText = textDocumentProxy.documentContextBeforeInput ?? ""
-                keystrokeTrace.append(.decision(.apply(KeystrokeTraceDecisionApply(
+                appendTrace(.decision(.apply(KeystrokeTraceDecisionApply(
                     reasonCode: .autocorrectApplied,
                     path: .inline,
                     rawLMLogProb: rawLMLogProb,
@@ -3672,12 +3730,12 @@ extension KeyboardViewController: KeyboardViewDelegate {
                     afterText: afterText,
                     deleteCount: deleteCount,
                     insertCount: appliedText.count
-                ))))
+                ))), attribution: attribution)
             }
         case .leaveAsIs:
             lastAutoCorrection = nil
             if let decisionSkipReason {
-                captureTraceSkip(decisionSkipReason)
+                captureTraceSkip(decisionSkipReason, attribution: attribution)
             }
         }
     }
@@ -3699,13 +3757,15 @@ extension KeyboardViewController: KeyboardViewDelegate {
         capturedDocId: UUID,
         capturedToken: UInt64,
         rawLMLogProb: Double?,
-        typedLiteralRawLMLogProb: Double?
+        typedLiteralRawLMLogProb: Double?,
+        attribution: KeystrokeTraceAttribution
     ) {
         if self.view.window == nil {
             captureTraceSkip(
                 .deferredApplyKeyboardNotLive,
                 secureInputAvailable: false,
-                checkedWord: typedWord
+                checkedWord: typedWord,
+                attribution: attribution
             )
             return
         }
@@ -3717,7 +3777,8 @@ extension KeyboardViewController: KeyboardViewDelegate {
             FileLogger.shared.debug(.keyboard, "retroactive correction suppressed — defensive mode")
             captureTraceSkip(
                 .deferredApplyDocumentIdentityChanged,
-                checkedWord: typedWord
+                checkedWord: typedWord,
+                attribution: attribution
             )
             return
         }
@@ -3725,7 +3786,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         // Supersession guard (monotonic epoch): if the inline apply or any other
         // mutation ran first, the epoch moved and this stale plan is dropped.
         guard keystrokeEpoch == capturedEpoch else {
-            captureTraceSkip(.deferredApplyEpochChanged, checkedWord: typedWord)
+            captureTraceSkip(.deferredApplyEpochChanged, checkedWord: typedWord, attribution: attribution)
             return
         }
 
@@ -3736,7 +3797,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
                 liveDocumentId == nil || liveDocumentId == Self.noFieldDocumentId
                     ? .deferredApplyHostTargetGone
                     : .deferredApplyDocumentIdentityChanged
-            captureTraceSkip(reasonCode, checkedWord: typedWord)
+            captureTraceSkip(reasonCode, checkedWord: typedWord, attribution: attribution)
             return
         }
 
@@ -3745,7 +3806,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         let liveContext = textDocumentProxy.documentContextBeforeInput ?? ""
         guard shouldApplyLookupResult(capturedToken: capturedToken, liveToken: liveToken),
               let livePlan = RetroactiveApplyPlan.revalidated(plan, in: liveContext) else {
-            captureTraceSkip(.deferredApplyContextTokenChanged, checkedWord: typedWord)
+            captureTraceSkip(.deferredApplyContextTokenChanged, checkedWord: typedWord, attribution: attribution)
             return
         }
 
@@ -3771,7 +3832,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
                     in: targetContext,
                     count: livePlan.deleteCount
                 ) ?? "<unreadable>"
-            ))
+            ), attribution: attribution)
             return
         }
 
@@ -3785,9 +3846,9 @@ extension KeyboardViewController: KeyboardViewDelegate {
         let verifyContext = textDocumentProxy.documentContextBeforeInput ?? ""
         let verified = verifyContext.contains(plan.insert)
         if traceApplyIsSecure {
-            appendTraceRedactionMarker()
+            appendTraceRedactionMarker(attribution: attribution)
         } else {
-            keystrokeTrace.append(.decision(.apply(KeystrokeTraceDecisionApply(
+            appendTrace(.decision(.apply(KeystrokeTraceDecisionApply(
                 reasonCode: .autocorrectApplied,
                 path: .retro,
                 rawLMLogProb: rawLMLogProb,
@@ -3796,7 +3857,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
                 afterText: verifyContext,
                 deleteCount: plan.deleteCount,
                 insertCount: plan.insert.count
-            ))))
+            ))), attribution: attribution)
         }
         if verified {
             FileLogger.shared.debug(.keyboard, "retroactive autocorrect",
@@ -3824,17 +3885,19 @@ extension KeyboardViewController: KeyboardViewDelegate {
         _ entries: [(typedWord: String, commitContextSuffix: String)],
         capturedEpoch: UInt64,
         capturedDocId: UUID,
-        capturedToken: UInt64
+        capturedToken: UInt64,
+        attribution: KeystrokeTraceAttribution
     ) {
         if self.view.window == nil {
             captureTraceSkip(
                 .deferredApplyKeyboardNotLive,
-                secureInputAvailable: false
+                secureInputAvailable: false,
+                attribution: attribution
             )
             return
         }
         guard keystrokeEpoch == capturedEpoch else {
-            captureTraceSkip(.deferredApplyEpochChanged)
+            captureTraceSkip(.deferredApplyEpochChanged, attribution: attribution)
             return
         }
         let liveDocumentId = safeDocumentIdentifier()
@@ -3843,12 +3906,12 @@ extension KeyboardViewController: KeyboardViewDelegate {
                 liveDocumentId == nil || liveDocumentId == Self.noFieldDocumentId
                     ? .deferredApplyHostTargetGone
                     : .deferredApplyDocumentIdentityChanged
-            captureTraceSkip(reasonCode)
+            captureTraceSkip(reasonCode, attribution: attribution)
             return
         }
         let liveToken = keyboardContextToken(keyboardView)
         guard shouldApplyLookupResult(capturedToken: capturedToken, liveToken: liveToken) else {
-            captureTraceSkip(.deferredApplyContextTokenChanged)
+            captureTraceSkip(.deferredApplyContextTokenChanged, attribution: attribution)
             return
         }
         for entry in entries {

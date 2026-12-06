@@ -314,13 +314,33 @@ export function makeMetaEvent({ action, sessionID, attributes }) {
   };
 }
 
-export function encodeTraceRecord(event, timestamp = new Date().toISOString()) {
+function canonicalTraceID(id) {
+  if (id == null) return undefined;
+  if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) {
+    throw new TypeError('Invalid trace UUID');
+  }
+  return id.toUpperCase();
+}
+
+export function traceRecordMatchesSession(record, { kind, id }) {
+  const sessionID = canonicalTraceID(id);
+  if (sessionID === undefined || record.schemaVersion !== TRACE_SCHEMA_VERSION) return false;
+  switch (kind) {
+    case 'keyboardAppearance': return canonicalTraceID(record.appearanceID) === sessionID;
+    case 'dictation': return canonicalTraceID(record.dictationID) === sessionID;
+    default: return false;
+  }
+}
+
+export function encodeTraceRecord(event, timestamp = new Date().toISOString(), attribution = {}) {
   validateEvent(event);
-  const record = {
+  const record = omitUndefinedFields({
     schemaVersion: TRACE_SCHEMA_VERSION,
     timestamp,
     event,
-  };
+    appearanceID: canonicalTraceID(attribution.appearanceID),
+    dictationID: canonicalTraceID(attribution.dictationID),
+  });
   return Buffer.from(`${stableStringify(record)}\n`, 'utf8');
 }
 
@@ -562,10 +582,10 @@ export class KeystrokeTraceRecorder {
     this.segmentStore.onSegmentRoll = callback;
   }
 
-  append(event, timestamp) {
+  append(event, timestamp, attribution) {
     if (this.ring === null) this.ring = new TraceByteRing(this.ringCapacityBytes);
 
-    const line = encodeTraceRecord(event, timestamp ?? new Date().toISOString());
+    const line = encodeTraceRecord(event, timestamp ?? new Date().toISOString(), attribution);
     if (line.length > this.ring.capacityBytes) {
       return {
         status: 'event-exceeds-ring-capacity',

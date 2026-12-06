@@ -591,6 +591,24 @@ public enum KeystrokeTraceEvent: Equatable, Codable {
     }
 }
 
+/// Identity known by the caller when the event is captured.
+public struct KeystrokeTraceAttribution {
+    public let appearanceID: UUID?
+    public let dictationID: UUID?
+
+    public init(appearanceID: UUID? = nil, dictationID: UUID? = nil) {
+        self.appearanceID = appearanceID
+        self.dictationID = dictationID
+    }
+
+    public static let unscoped = KeystrokeTraceAttribution()
+}
+
+public enum KeystrokeTraceSession {
+    case keyboardAppearance(UUID)
+    case dictation(UUID)
+}
+
 /// Common NDJSON envelope. `schemaVersion` is present on every encoded record.
 public struct KeystrokeTraceRecord: Codable, Equatable {
     public static let currentSchemaVersion = KeystrokeTraceSchema.currentVersion
@@ -598,16 +616,28 @@ public struct KeystrokeTraceRecord: Codable, Equatable {
     public let schemaVersion: Int
     public let timestamp: String
     public let event: KeystrokeTraceEvent
+    public let appearanceID: UUID?
+    public let dictationID: UUID?
 
     /// Creates a schema-versioned envelope for one event.
     public init(
         timestamp: String,
         event: KeystrokeTraceEvent,
-        schemaVersion: Int = KeystrokeTraceRecord.currentSchemaVersion
+        schemaVersion: Int = KeystrokeTraceRecord.currentSchemaVersion,
+        attribution: KeystrokeTraceAttribution = .unscoped
     ) {
         self.schemaVersion = schemaVersion
         self.timestamp = timestamp
         self.event = event
+        self.appearanceID = attribution.appearanceID
+        self.dictationID = attribution.dictationID
+    }
+
+    public func matches(_ session: KeystrokeTraceSession) -> Bool {
+        switch session {
+        case let .keyboardAppearance(id): return appearanceID == id
+        case let .dictation(id): return dictationID == id
+        }
     }
 }
 
@@ -1041,11 +1071,13 @@ public final class KeystrokeTraceRecorder: @unchecked Sendable {
     @discardableResult
     public func append(
         _ event: KeystrokeTraceEvent,
-        timestamp: Date? = nil
+        timestamp: Date? = nil,
+        attribution: KeystrokeTraceAttribution = .unscoped
     ) throws -> KeystrokeTraceAppendResult {
         let record = KeystrokeTraceRecord(
             timestamp: dateFormatter.string(from: timestamp ?? Date()),
-            event: event
+            event: event,
+            attribution: attribution
         )
         let encodedRecord = try encoder.encode(record)
         let encodedByteCount = encodedRecord.count + 1
