@@ -190,7 +190,9 @@ function makeEndpoint(endpointSilenceMs = DEFAULT_ENDPOINT_SILENCE_MS, partial =
   return new StreamingEndpoint({ endpointSilenceMs, ...partial });
 }
 
-function makeSileroOutput(decision) {
+// Adaptive frames pass the shadow DSP floor so peak-above-floor bookkeeping (retained gap,
+// trailing silence, accumulator) sees real levels, as Swift does. Silero frames pass null.
+function makeSileroOutput(decision, floorDb = null) {
   const evidence = decision?.evidence ?? 'silence';
   return {
     isSpeech: evidence === 'strong' || evidence === 'continuing',
@@ -199,7 +201,7 @@ function makeSileroOutput(decision) {
     thresholdDb: null,
     continuationThresholdDb: null,
     silenceThresholdDb: null,
-    floorDb: null,
+    floorDb,
     floorConverged: false,
     dynamicsSpreadDb: null,
     shortSpreadDb: null,
@@ -442,6 +444,9 @@ export function makeRecorderHarness({
     adaptiveLatestDetectorOutput: null,
     adaptiveCandidateStartSample: null,
     adaptiveProtectedSourceSpans: [],
+    // adaptiveRetentionSourceSpans: weak normal-lock audio. Pinned through trim, filter and stop,
+    // but never speech evidence and never a vote.
+    adaptiveRetentionSourceSpans: [],
     gate,
     endpoint,
     endpointMachineEnabled,
@@ -1109,10 +1114,12 @@ export function makeRecorderHarness({
         evidenceSpans = gapSourceSpans;
       }
       // Protected spans are undecided, not speech: they keep PCM without marking evidence.
+      // Retention spans are pinned like protected spans, and they stay out of the evidence list.
       const keptSourceSpans = normalizeSourceSpans([
         ...preRollSpans,
         ...evidenceSpans,
         ...this.adaptiveProtectedSourceSpans,
+        ...this.adaptiveRetentionSourceSpans,
       ]);
       for (const span of gapSourceSpans) {
         for (const filteredSpan of uncoveredSourceSpans(
@@ -1146,21 +1153,58 @@ export function makeRecorderHarness({
       this.retainedGapSourceSpans.length = 0;
       this.retainedGapSpeechEvidenceSourceSpans.length = 0;
       this.adaptiveProtectedSourceSpans.length = 0;
+      this.adaptiveRetentionSourceSpans.length = 0;
       this.retainedGapEvidenceSamples = 0;
       this.retainedGapPeakAboveFloorDb = null;
     },
 
-    // Mirrors Swift protectAdaptiveDecisionWindow: candidate audio from first support through
-    // the current frame is protected. Leaving the candidate phase decides it.
-    protectAdaptiveDecisionWindow(throughSample) {
-      if (this.adaptivePhase === 'candidate') {
+    // Mirrors Swift protectAdaptiveDecisionWindow. Bridge frames (retention without a fresh
+    // witness) protect their own source range but never promote pending spans. Only a fresh
+    // whisper witness or normal Silero lock confirms speech.
+    // Retention spans are capped at one noise window. The oldest pins drop first, so a long
+    // stationary noise run cannot pin a whole gap.
+    appendAdaptiveRetentionSpan(span) {
+      const spans = this.adaptiveRetentionSourceSpans;
+      appendSourceSpan(spans, span);
+      let excess = spans.reduce((total, s) => total + s.endSample - s.startSample, 0)
+        - this.maxNoiseSamples;
+      while (excess > 0 && spans.length > 0) {
+        const oldest = spans[0];
+        const size = oldest.endSample - oldest.startSample;
+        if (size <= excess) {
+          spans.shift();
+          excess -= size;
+        } else {
+          spans[0] = { startSample: oldest.startSample + excess, endSample: oldest.endSample };
+          excess = 0;
+        }
+      }
+    },
+
+    protectAdaptiveDecisionWindow(frameStartSample, throughSample) {
+      const output = this.adaptiveLatestDetectorOutput;
+      if (!output) return;
+      if (output.retentionEvidence) {
+        // Weak witness holds this frame's audio in every phase. It is not promoted to speech evidence.
+        const startSample = Math.max(frameStartSample, this.retainedGapStartSessionSamples ?? frameStartSample);
+        if (throughSample > startSample) {
+          this.appendAdaptiveRetentionSpan({ startSample, endSample: throughSample });
+        }
+      }
+      if (output.phase === 'normal' || output.freshVote) {
+        if (this.adaptiveProtectedSourceSpans.length > 0) {
+          this.promoteProtectedAdaptiveSpansToEvidence();
+        }
+      } else if (output.phase === 'candidate') {
         if (this.adaptiveCandidateStartSample === null) return;
         const windowStart = this.adaptiveCandidateStartSample;
         const startSample = Math.max(windowStart, this.retainedGapStartSessionSamples ?? windowStart);
         if (throughSample <= startSample) return;
         appendSourceSpan(this.adaptiveProtectedSourceSpans, { startSample, endSample: throughSample });
-      } else if (this.adaptiveProtectedSourceSpans.length > 0 && this.adaptivePhase !== 'idle') {
-        this.promoteProtectedAdaptiveSpansToEvidence();
+      } else if (output.retentionActive) {
+        const startSample = Math.max(frameStartSample, this.retainedGapStartSessionSamples ?? frameStartSample);
+        if (throughSample <= startSample) return;
+        appendSourceSpan(this.adaptiveProtectedSourceSpans, { startSample, endSample: throughSample });
       }
     },
 
@@ -1181,6 +1225,7 @@ export function makeRecorderHarness({
       this.adaptiveLatestDetectorOutput = null;
       this.adaptiveCandidateStartSample = null;
       this.adaptiveProtectedSourceSpans.length = 0;
+      this.adaptiveRetentionSourceSpans.length = 0;
     },
 
     retainedGapHasSpeechEvidence() {
@@ -1277,8 +1322,11 @@ export function makeRecorderHarness({
         this.filterRetainedGapToPreRollAndSpeechEvidence();
         if (this.retainedGapSamples === 0) this.clearRetainedGap();
       } else if (!this.retainedGapHasSpeechEvidence()) {
-        // Undecided adaptive evidence keeps the gap until its onset decision resolves.
-        if (this.adaptiveProtectedSourceSpans.length === 0) this.shedRetainedGap();
+        // Undecided candidate evidence keeps the gap until its onset decision resolves. Retention
+        // pins do not block shedding, so an overflowing idle gap stays bounded.
+        if (this.adaptiveProtectedSourceSpans.length === 0) {
+          this.shedRetainedGap();
+        }
       } else {
         this.moveRetainedGapToAccumulator();
       }
@@ -1316,6 +1364,7 @@ export function makeRecorderHarness({
       frameDb,
       highBandRatioDb,
       adaptiveSubframes,
+      floorDb,
     }) {
       const defaultCounts = adaptiveSubframeSampleCounts(frameSamples);
       const slices = Array.isArray(adaptiveSubframes) && adaptiveSubframes.length > 0
@@ -1340,9 +1389,13 @@ export function makeRecorderHarness({
           highBandRatioDb: slice.highBandRatioDb,
           sileroEvidence,
           endpointActive,
+          floorDb,
         });
         sliceStart += sampleCount;
-        let evidence = lastOutput.selectedEvidence;
+        // Mirrors Swift adaptiveEndpointVote: only Silero (normal lock) and fresh whisper witnesses vote.
+        let evidence = lastOutput.phase === 'normal' || lastOutput.freshVote
+          ? lastOutput.selectedEvidence
+          : 'silence';
         if (evidence === 'continuing' && lastOutput.phase === 'whisper' && endpointOnsetPending) {
           evidence = 'strong';
         }
@@ -1354,7 +1407,8 @@ export function makeRecorderHarness({
       this.adaptiveStopCandidateAccepted = lastOutput.stopCandidateAccepted;
       this.adaptiveLatestDetectorOutput = lastOutput;
       // Candidate start is state: the latest subframe decides it. Idle releases the protected window
-      // without marking speech (Swift runAdaptiveDetector).
+      // without marking speech (Swift runAdaptiveDetector). Retention pins survive idle, so they
+      // accumulate across idle frames; clearRetainedGap releases them.
       this.adaptiveCandidateStartSample = lastOutput.candidateStartSeconds === null
         ? null
         : Math.round(lastOutput.candidateStartSeconds * 16000);
@@ -1390,6 +1444,15 @@ export function makeRecorderHarness({
       if (this.isModelBacked()) {
         this.latestSileroDecision = this.sileroEvidenceProcessor.consumeMany(probabilities);
       }
+      // Adaptive runs the DSP gate as a shadow first, as Swift does. It owns priming and floor
+      // tracking, and its finite floor feeds the whisper detector. Its votes never reach the endpoint.
+      let shadowOutput = null;
+      if (this.effectiveVADSource === 'adaptive') {
+        shadowOutput = this.gate.process(frameDb, frameDuration, {
+          highBandRatioDb,
+          withinUtteranceContext: previousState === 'speechActive' || previousState === 'endPending',
+        });
+      }
       let adaptiveEvidence = null;
       if (this.effectiveVADSource === 'adaptive') {
         adaptiveEvidence = this.processAdaptiveCallback({
@@ -1398,6 +1461,7 @@ export function makeRecorderHarness({
           frameDb,
           highBandRatioDb,
           adaptiveSubframes,
+          floorDb: shadowOutput.floorDb,
         });
       }
       const adjacentStepDb = previousFrameDb === null
@@ -1415,20 +1479,12 @@ export function makeRecorderHarness({
       }
       this.slowOnsetTriggerTime = null;
       const primingWasComplete = this.primingComplete;
-      // Adaptive runs the DSP gate as a shadow: it owns priming and floor tracking, but its
-      // votes never reach the endpoint. Silero bypasses the gate entirely.
-      let shadowOutput = null;
-      if (this.effectiveVADSource === 'adaptive') {
-        shadowOutput = this.gate.process(frameDb, frameDuration, {
-          highBandRatioDb,
-          withinUtteranceContext: previousState === 'speechActive' || previousState === 'endPending',
-        });
-      }
+      // Silero bypasses the gate entirely.
       this.adaptiveShadowOutput = shadowOutput;
       const output = this.isModelBacked()
         ? makeSileroOutput(this.effectiveVADSource === 'adaptive'
           ? { evidence: adaptiveEvidence }
-          : this.latestSileroDecision)
+          : this.latestSileroDecision, shadowOutput?.floorDb ?? null)
         : this.gate.process(frameDb, frameDuration, {
           highBandRatioDb,
           withinUtteranceContext: previousState === 'speechActive' || previousState === 'endPending',
@@ -1764,7 +1820,10 @@ export function makeRecorderHarness({
       }
       if (output.isSpeech) this.speechSamples += frameSamples;
       if (this.endpointMachineEnabled) {
-        const isTrailingSilence = endpointEvidence === 'silence';
+        // Retention frames keep their vote (endpointEvidence is unchanged) but are excluded from
+        // the trailing-silence run, so trim and stop cannot cut them.
+        const isTrailingSilence = endpointEvidence === 'silence'
+          && this.adaptiveLatestDetectorOutput?.retentionEvidence !== true;
         this.contiguousTrailingSilenceSamples = isTrailingSilence
           ? this.contiguousTrailingSilenceSamples + frameSamples
           : 0;
@@ -1783,7 +1842,9 @@ export function makeRecorderHarness({
           this.contiguousTrailingSilencePeakAboveFloorDb = null;
         }
       } else {
-        const isTrailingSilence = !output.isSpeech;
+        // Retention frames are pinned: they reset the trailing-silence run, so trim cannot cut them.
+        const isTrailingSilence = !output.isSpeech
+          && this.adaptiveLatestDetectorOutput?.retentionEvidence !== true;
         this.contiguousTrailingSilenceSamples = isTrailingSilence
           ? this.contiguousTrailingSilenceSamples + frameSamples
           : 0;
@@ -1849,7 +1910,7 @@ export function makeRecorderHarness({
           );
           if (this.effectiveVADSource === 'adaptive') {
             // Swift protects the candidate window right after appending the gap frame.
-            this.protectAdaptiveDecisionWindow(frameStartSamples + frameSamples);
+            this.protectAdaptiveDecisionWindow(frameStartSamples, frameStartSamples + frameSamples);
           }
           this.manageRetainedGapOverflow();
         }
@@ -2127,7 +2188,14 @@ export function makeRecorderHarness({
             weightedSilenceCreditMs: decisionAmbiguousCreditSamples / 16,
             physicalTrailingSilenceMs: this.contiguousTrailingSilenceSamples / 16,
           }, emissionSourceSpans);
+          // Swift keeps the adaptive pins across emit (clearAccumulator does not touch them), so
+          // carry them past the clear. The trimmed tail's protected audio then survives into the
+          // next gap through filterRetainedGapToPreRollAndSpeechEvidence.
+          const carriedProtectedSpans = this.adaptiveProtectedSourceSpans.map(span => ({ ...span }));
+          const carriedRetentionSpans = this.adaptiveRetentionSourceSpans.map(span => ({ ...span }));
           this.clearRetainedGap();
+          this.adaptiveProtectedSourceSpans.push(...carriedProtectedSpans);
+          this.adaptiveRetentionSourceSpans.push(...carriedRetentionSpans);
           // Clear the emitted chunk before overflow can promote its trimmed tail.
           this.accumulatorSamples = 0;
           this.accumulatorSourceSpans.length = 0;

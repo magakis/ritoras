@@ -598,6 +598,21 @@ describe('VAD telemetry replay and fixtures', () => {
       return frames;
     }
 
+    // Floor-supplied pattern: quiet runs sit just above the floor, loud runs alternate
+    // high-band ratios so successive elevated lobes differ in spectral shape.
+    const testFloorDb = -66;
+    function evolvingPattern(runs, { low = -64, high = -54, floor = testFloorDb, ratios = [whisperRatioDb, -12], ...extra } = {}) {
+      const frames = [];
+      let loudIndex = 0;
+      for (let run = 0; run < runs; run += 1) {
+        const loud = run % 2 === 1;
+        const ratio = loud ? ratios[loudIndex % ratios.length] : lowBandRatioDb;
+        if (loud) loudIndex += 1;
+        frames.push(...hold(runFrames, loud ? high : low, { ratio, floor, ...extra }));
+      }
+      return frames;
+    }
+
     // Feeds frames on one sample timeline and returns one output per frame.
     function feed(detector, timeline, frames) {
       return frames.map((frame) => {
@@ -608,6 +623,7 @@ describe('VAD telemetry replay and fixtures', () => {
           highBandRatioDb: frame.ratio ?? whisperRatioDb,
           sileroEvidence: frame.evidence ?? null,
           endpointActive: frame.endpointActive ?? false,
+          floorDb: frame.floor ?? null,
         });
         timeline.index += 1;
         return output;
@@ -653,17 +669,31 @@ describe('VAD telemetry replay and fixtures', () => {
       assert.ok(outputs.some((output) => output.confirmedOnsetStartSeconds !== null));
     });
 
-    it('supports louder peaks up to the -40 dBFS ceiling and no higher', () => {
-      const loud = whisperPattern(10, { low: -50, high: -41 });
-      const loudOutputs = feed(new VADWhisperDetector(), { index: 0 }, loud);
-      assert.ok(loudOutputs.every((output) => output.supported === true));
-      assert.ok(loudOutputs.some((output) => output.confirmedOnsetStartSeconds !== null));
+    it('keeps the -40 dBFS ceiling only when no finite floor is supplied', () => {
+      const loud = whisperPattern(10, { low: -50, high: -39 });
+      const fallback = feed(new VADWhisperDetector(), { index: 0 }, loud);
+      const fallbackPeaks = fallback.filter((_, index) => loud[index].db === -39);
+      assert.ok(fallbackPeaks.length > 0);
+      assert.ok(fallbackPeaks.every((output) => output.supported === false), 'fixed ceiling without a floor');
 
-      const tooLoud = whisperPattern(10, { low: -50, high: -39 });
-      const tooLoudOutputs = feed(new VADWhisperDetector(), { index: 0 }, tooLoud);
-      const peakFrames = tooLoudOutputs.filter((_, index) => tooLoud[index].db === -39);
-      assert.ok(peakFrames.length > 0);
-      assert.ok(peakFrames.every((output) => output.supported === false));
+      // A missing-or-nonfinite floor keeps the conservative ceiling.
+      const nonfinite = evolvingPattern(10, { low: -50, high: -39, floor: Number.NaN });
+      const nonfiniteOutputs = feed(new VADWhisperDetector(), { index: 0 }, nonfinite);
+      const nonfinitePeaks = nonfiniteOutputs.filter((_, index) => nonfinite[index].db === -39);
+      assert.ok(nonfinitePeaks.every((output) => output.supported === false), 'nonfinite floor keeps the ceiling');
+
+      const floored = evolvingPattern(10, { low: -50, high: -39, floor: -52 });
+      const flooredOutputs = feed(new VADWhisperDetector(), { index: 0 }, floored);
+      assert.ok(flooredOutputs.every((output) => output.supported === true), 'a finite floor removes the ceiling');
+      assert.ok(flooredOutputs.some((output) => output.confirmedOnsetStartSeconds !== null));
+    });
+
+    it('crosses the -40 dBFS level without dropout when a finite floor is supplied', () => {
+      const frames = evolvingPattern(10, { low: -50, high: -35, floor: -52 });
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, frames);
+      assert.ok(outputs.every((output) => output.supported === true));
+      assert.ok(outputs.some((output) => output.confirmedOnsetStartSeconds !== null));
+      assert.equal(outputs.at(-1).phase, 'whisper');
     });
 
     it('rejects modulation whose high band never reaches the whisper threshold', () => {
@@ -747,17 +777,122 @@ describe('VAD telemetry replay and fixtures', () => {
       assert.equal(outputs.at(-1).whisperPreferenceActive, false);
     });
 
-    it('locks normal speech on strong Silero and releases only after endpoint idle', () => {
+    it('locks normal speech on strong Silero and releases on endpoint idle', () => {
       const detector = new VADWhisperDetector();
       const timeline = { index: 0 };
       const strong = feed(detector, timeline, hold(5, -60, { evidence: 'strong' }));
       assert.ok(strong.every((output) => output.phase === 'normal'));
-      const held = feed(detector, timeline, whisperPattern(8, { evidence: 'silence', endpointActive: true }));
-      assert.ok(held.every((output) => output.phase === 'normal'), 'whisper is never promoted during normal speech');
-      assert.ok(held.every((output) => output.confirmedOnsetStartSeconds === null));
       const released = feed(detector, timeline, quiet(1, { evidence: 'silence', endpointActive: false }));
       assert.notEqual(released[0].phase, 'normal');
       assert.equal(released[0].selectedEvidence, 'silence');
+    });
+
+    it('hands locked normal speech to whisper only after sustained structured lows', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      feed(detector, timeline, hold(5, -60, { evidence: 'strong' }));
+      const outputs = feed(detector, timeline, evolvingPattern(10, { evidence: 'silence', endpointActive: true }));
+      const handoff = outputs.findIndex((output) => output.phase === 'whisper');
+      assert.ok(handoff >= 0, 'expected a handoff from sustained structured lows');
+      assert.ok(outputs.slice(0, handoff).every((output) => output.phase === 'normal'));
+      assert.equal(outputs[handoff].selectedEvidence, 'strong');
+      assert.equal(outputs[handoff].freshVote, true);
+      assert.ok((handoff + 1) * frameDuration >= 0.2 - 1e-9, 'handoff needs 200 ms of uninterrupted low evidence');
+    });
+
+    it('keeps a locked run normal through transient low dips and cancels on renewed strong', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      feed(detector, timeline, hold(5, -60, { evidence: 'strong' }));
+      // Each low stretch is 150 ms, short of the 200 ms uninterrupted requirement, and
+      // a strong frame between them restarts the count.
+      const before = feed(detector, timeline, evolvingPattern(3, { evidence: 'silence', endpointActive: true }));
+      const renewed = feed(detector, timeline, [{ db: -60, evidence: 'strong', endpointActive: true }]);
+      const after = feed(detector, timeline, evolvingPattern(3, { evidence: 'silence', endpointActive: true }));
+      const all = [...before, ...renewed, ...after];
+      assert.ok(all.every((output) => output.phase === 'normal'), 'short dips never unlock');
+      assert.ok(all.every((output) => output.confirmedOnsetStartSeconds === null));
+      assert.equal(renewed[0].selectedEvidence, 'strong');
+    });
+
+    // Negative controls for the relative witness. Each must stay unconfirmed under a floor.
+    function flatRuns(runs) {
+      const frames = [];
+      for (let run = 0; run < runs; run += 1) {
+        const loud = run % 2 === 1;
+        frames.push(...hold(runFrames, loud ? -54 : -64, { ratio: whisperRatioDb, floor: testFloorDb }));
+      }
+      return frames;
+    }
+
+    it('rejects flat spectra, identical periodic cycles and a single impulse under a floor', () => {
+      const flat = feed(new VADWhisperDetector(), { index: 0 }, flatRuns(10));
+      assert.ok(flat.every((output) => output.confirmedOnsetStartSeconds === null), 'flat spectrum');
+
+      const periodic = feed(new VADWhisperDetector(), { index: 0 }, evolvingPattern(12, { ratios: [whisperRatioDb] }));
+      assert.ok(periodic.every((output) => output.confirmedOnsetStartSeconds === null), 'identical cycles');
+
+      const impulse = [
+        ...hold(20, -66, { ratio: lowBandRatioDb, floor: testFloorDb }),
+        { db: -50, ratio: whisperRatioDb, floor: testFloorDb },
+        ...hold(20, -66, { ratio: lowBandRatioDb, floor: testFloorDb }),
+      ];
+      const impulseOutputs = feed(new VADWhisperDetector(), { index: 0 }, impulse);
+      assert.ok(impulseOutputs.every((output) => output.confirmedOnsetStartSeconds === null), 'single impulse');
+    });
+
+    it('rejects a low-band thump over steady hiss under a floor', () => {
+      const frames = [];
+      for (let run = 0; run < 10; run += 1) {
+        const thump = run % 2 === 1;
+        frames.push(...hold(runFrames, thump ? -54 : -64, {
+          ratio: thump ? lowBandRatioDb : whisperRatioDb,
+          floor: testFloorDb,
+        }));
+      }
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, frames);
+      assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null));
+      assert.ok(outputs.every((output) => output.freshVote === false));
+    });
+
+    it('leaves elevations under 8 dB above the floor to Silero, not the relative witness', () => {
+      // Quiet runs at -64 and loud runs at -60 give 6 dB of peak contrast over a -66 floor.
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, evolvingPattern(10, { low: -64, high: -60 }));
+      assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null));
+    });
+
+    it('confirms speech that stays above the floor but dips 8 dB below its own peak', () => {
+      // Loud runs at -48 dBFS and troughs at -58 dBFS: the troughs stay elevated over the
+      // -66 floor, so no run drops back to the floor. Crests below the window peak still split
+      // the speech into lobes with varying high-band shape.
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, evolvingPattern(10, { low: -58, high: -48 }));
+      assert.ok(outputs.some((output) => output.confirmedOnsetStartSeconds !== null));
+      // The same level shape with a constant high band has no spectral variation: rejected.
+      const flat = feed(new VADWhisperDetector(), { index: 0 }, evolvingPattern(10, { low: -58, high: -48, ratios: [whisperRatioDb] }));
+      assert.ok(flat.every((output) => output.confirmedOnsetStartSeconds === null), 'flat high band over a dipping level');
+    });
+
+    it('treats nonfinite frame levels as unsupported without throwing', () => {
+      const frames = evolvingPattern(10).map((frame, index) => (index % 7 === 0 ? { ...frame, db: Number.NaN } : frame));
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, frames);
+      assert.equal(outputs.length, frames.length);
+      outputs.forEach((output, index) => {
+        assert.ok(Number.isFinite(output.supportSeconds), `support finite at ${index}`);
+        if (!Number.isFinite(frames[index].db)) assert.equal(output.supported, false);
+      });
+    });
+
+    it('keeps the vote fields coherent when the floor mode switches mid-stream', () => {
+      const detector = new VADWhisperDetector();
+      const mixed = [
+        ...feed(detector, { index: 0 }, evolvingPattern(6, { floor: testFloorDb })),
+        ...feed(detector, { index: 60 }, evolvingPattern(6, { floor: null })),
+      ];
+      mixed.forEach((output) => {
+        assert.equal(typeof output.freshVote, 'boolean');
+        assert.equal(typeof output.retentionActive, 'boolean');
+        if (output.freshVote) assert.notEqual(output.selectedEvidence, 'silence');
+      });
     });
 
     it('rejects flat high-band noise and sub-spread ripple', () => {

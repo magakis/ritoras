@@ -174,6 +174,15 @@ export const VAD_WHISPER_MIN_LEG_S = 0.04;
 export const VAD_WHISPER_MIN_LEGS = 2;
 export const VAD_WHISPER_ONSET_CONFIRM_S = 0.20;
 export const VAD_WHISPER_PREFERENCE_EXPIRY_S = 5.0;
+// With a supplied floor, the ceiling gate is replaced by a joint witness: elevated samples
+// sit at least PEAK_CONTRAST_DB above the floor. LOW_EVIDENCE_HANDOFF_S is the uninterrupted
+// low-Silero time a locked normal run needs before it may hand off to whisper.
+export const VAD_WHISPER_PEAK_CONTRAST_DB = 8.0;
+export const VAD_WHISPER_LOW_EVIDENCE_HANDOFF_S = 0.20;
+// Weak retention witness for normal lock: changing spectral shape with the envelope above the
+// floor. It needs neither crest lobes nor a confirmed onset, and it never casts a vote.
+export const VAD_WHISPER_RETENTION_SUPPORT_S = 0.08;
+export const VAD_WHISPER_RETENTION_FLOOR_MARGIN_DB = 4.0;
 export const VAD_WHISPER_MAX_ENTRIES = 512;
 const WHISPER_TIME_EPSILON_S = 1e-9;
 
@@ -252,6 +261,8 @@ export class VADWhisperDetector {
     this.whisperActive = false;
     this.preferenceActive = false;
     this.lastWitnessSeconds = null;
+    this.windowFloorDb = null;
+    this.lowEvidenceSinceSeconds = null;
   }
 
   process({
@@ -261,6 +272,7 @@ export class VADWhisperDetector {
     highBandRatioDb,
     sileroEvidence = null,
     endpointActive = false,
+    floorDb = null,
   }) {
     if (!Number.isFinite(sourceOffsetSeconds) || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
       this.resetState();
@@ -274,9 +286,21 @@ export class VADWhisperDetector {
     this.lastEndSeconds = end;
     if (sileroEvidence !== null) this.latestEvidence = sileroEvidence;
 
+    // A finite floor replaces the fixed ceiling with the relative joint witness. A missing
+    // or nonfinite floor keeps the conservative fixed ceiling. Switching between the two
+    // modes drops the window, so the gates never mix.
+    const relativeFloor = Number.isFinite(floorDb) ? floorDb : null;
+    if ((this.windowFloorDb === null) !== (relativeFloor === null)) {
+      this.entries = [];
+      this.candidate = null;
+      this.whisperActive = false;
+    }
+    this.windowFloorDb = relativeFloor;
+
     const highBandFloorDb = this.highBandRatioThresholdDb - VAD_WHISPER_HIGH_BAND_FLOOR_BELOW_THRESHOLD_DB;
-    const supported = Number.isFinite(frameDb) && Number.isFinite(highBandRatioDb)
-      && frameDb >= VAD_WHISPER_LEVEL_MIN_DB && frameDb <= VAD_WHISPER_LEVEL_MAX_DB
+    const levelAccepted = Number.isFinite(frameDb) && frameDb >= VAD_WHISPER_LEVEL_MIN_DB
+      && (relativeFloor !== null || frameDb <= VAD_WHISPER_LEVEL_MAX_DB);
+    const supported = levelAccepted && Number.isFinite(highBandRatioDb)
       && highBandRatioDb >= highBandFloorDb;
     if (supported) {
       this.entries.push({ startSeconds: start, endSeconds: end, db: frameDb, hbrDb: highBandRatioDb });
@@ -284,18 +308,38 @@ export class VADWhisperDetector {
     }
     this.pruneEntries(end);
 
-    // Strong Silero locks normal speech. The lock releases only when the endpoint is
-    // idle and Silero is no longer strong, which covers failed normal onsets.
+    // Strong Silero locks normal speech and clears competing whisper state at once.
     if (this.latestEvidence === 'strong') {
       this.normalLocked = true;
       this.preferenceActive = false;
-    } else if (!endpointActive) {
-      this.normalLocked = false;
-    }
-    if (this.normalLocked) {
       this.enterNormalLocked();
       return this.output(this.latestEvidence, supported, null);
     }
+    // Idle endpoints release the lock, which covers failed normal onsets.
+    if (this.normalLocked && !endpointActive) {
+      this.normalLocked = false;
+    }
+    if (this.normalLocked) {
+      // Low Silero while locked: only time and structure since confidence fell count.
+      // A handoff needs that low run to last LOW_EVIDENCE_HANDOFF_S and a fresh confirmed
+      // witness. Transient dips, missing updates and bridge-only frames cannot unlock.
+      const since = this.lowEvidenceSinceSeconds ?? start;
+      this.lowEvidenceSinceSeconds = since;
+      const handoffWitness = this.isWitness(supported, end, VAD_WHISPER_ONSET_SUPPORT_S);
+      if (handoffWitness && end - since >= VAD_WHISPER_LOW_EVIDENCE_HANDOFF_S - WHISPER_TIME_EPSILON_S) {
+        this.normalLocked = false;
+        this.lowEvidenceSinceSeconds = null;
+        this.candidate = null;
+        this.whisperActive = true;
+        this.preferenceActive = true;
+        this.lastWitnessSeconds = end;
+        const contiguousStart = this.contiguousStart();
+        const onset = Math.max(since, contiguousStart ?? since);
+        return this.output('strong', supported, onset, true);
+      }
+      return this.output(this.latestEvidence, supported, null);
+    }
+    this.lowEvidenceSinceSeconds = null;
 
     if (!this.whisperActive && this.preferenceActive && this.lastWitnessSeconds !== null
       && end - this.lastWitnessSeconds > VAD_WHISPER_PREFERENCE_EXPIRY_S) {
@@ -346,7 +390,10 @@ export class VADWhisperDetector {
         selected = 'silence';
       }
     }
-    return this.output(selected, supported, confirmedOnset);
+    // A vote needs a confirmed onset or a witnessed continuation. A provisional candidate
+    // keeps its range through retention and casts no speech vote.
+    const freshVote = witness && (selected === 'strong' || selected === 'continuing');
+    return this.output(selected, supported, confirmedOnset, freshVote);
   }
 
   pruneEntries(now) {
@@ -370,6 +417,7 @@ export class VADWhisperDetector {
   // high-band threshold, the window's high-band ratio spans at least the spectral spread,
   // and its level spans at least the level spread. Noise windows stay under the level spread.
   shapeVaried() {
+    if (this.windowFloorDb !== null) return this.relativeShapeVaried(this.windowFloorDb);
     let maxHbr = -Infinity;
     let minHbr = Infinity;
     let maxDb = -Infinity;
@@ -385,6 +433,61 @@ export class VADWhisperDetector {
       && maxDb - minDb >= VAD_WHISPER_LEVEL_SPREAD_DB - WHISPER_TIME_EPSILON_S;
   }
 
+  // Relative witness used when a floor is supplied. The window must reach PEAK_CONTRAST_DB
+  // above the floor with a LEVEL_SPREAD_DB spread. Crest samples sit within LEVEL_SPREAD_DB of
+  // the window peak and above the floor, so a trough below the peak separates lobes even
+  // when speech never drops back to the floor. At least MIN_LEGS crest lobes of MIN_LEG_S
+  // must exist, an elevated sample must reach the high-band threshold, and the lobes' mean
+  // high-band ratios must differ by SPECTRAL_SPREAD_DB. Flat spectra, identical periodic
+  // cycles and isolated impulses leave too few or too similar lobes.
+  relativeShapeVaried(floor) {
+    let maxDb = -Infinity;
+    let minDb = Infinity;
+    for (const entry of this.entries) {
+      maxDb = Math.max(maxDb, entry.db);
+      minDb = Math.min(minDb, entry.db);
+    }
+    if (!(maxDb - floor >= VAD_WHISPER_PEAK_CONTRAST_DB - WHISPER_TIME_EPSILON_S
+      && maxDb - minDb >= VAD_WHISPER_LEVEL_SPREAD_DB - WHISPER_TIME_EPSILON_S)) {
+      return false;
+    }
+
+    const elevatedDb = floor + VAD_WHISPER_PEAK_CONTRAST_DB;
+    const crestDb = Math.max(elevatedDb, maxDb - VAD_WHISPER_LEVEL_SPREAD_DB);
+    let lobeCount = 0;
+    let lobeMinHbr = Infinity;
+    let lobeMaxHbr = -Infinity;
+    let maxElevatedHbr = -Infinity;
+    let runSeconds = 0;
+    let runWeightedHbr = 0;
+    const closeRun = () => {
+      if (runSeconds >= VAD_WHISPER_MIN_LEG_S - WHISPER_TIME_EPSILON_S) {
+        const meanHbr = runWeightedHbr / runSeconds;
+        lobeCount += 1;
+        lobeMinHbr = Math.min(lobeMinHbr, meanHbr);
+        lobeMaxHbr = Math.max(lobeMaxHbr, meanHbr);
+      }
+      runSeconds = 0;
+      runWeightedHbr = 0;
+    };
+    for (const entry of this.entries) {
+      if (entry.db >= elevatedDb - WHISPER_TIME_EPSILON_S) {
+        maxElevatedHbr = Math.max(maxElevatedHbr, entry.hbrDb);
+      }
+      if (entry.db >= crestDb - WHISPER_TIME_EPSILON_S) {
+        const duration = entry.endSeconds - entry.startSeconds;
+        runSeconds += duration;
+        runWeightedHbr += entry.hbrDb * duration;
+      } else {
+        closeRun();
+      }
+    }
+    closeRun();
+    return maxElevatedHbr >= this.highBandRatioThresholdDb - WHISPER_TIME_EPSILON_S
+      && lobeCount >= VAD_WHISPER_MIN_LEGS
+      && lobeMaxHbr - lobeMinHbr >= VAD_WHISPER_SPECTRAL_SPREAD_DB - WHISPER_TIME_EPSILON_S;
+  }
+
   isWitness(supported, end, required) {
     if (!supported) return false;
     const stats = this.stats();
@@ -393,6 +496,31 @@ export class VADWhisperDetector {
       && stats.shapeVaried
       && stats.lastLegSeconds !== null
       && end - stats.lastLegSeconds <= this.bridgeSeconds + WHISPER_TIME_EPSILON_S;
+  }
+
+  // Retention-only witness for normal lock. The current frame must be supported and the window
+  // must hold enough support and a high-band spread. With a floor, the envelope must also rise
+  // above it. No crest lobes or strong high-band frame are needed. Used only to hold source audio.
+  retentionWitness(supported) {
+    if (!supported) return false;
+    let support = 0;
+    let maxHbr = -Infinity;
+    let minHbr = Infinity;
+    let maxDb = -Infinity;
+    for (const entry of this.entries) {
+      support += entry.endSeconds - entry.startSeconds;
+      maxHbr = Math.max(maxHbr, entry.hbrDb);
+      minHbr = Math.min(minHbr, entry.hbrDb);
+      maxDb = Math.max(maxDb, entry.db);
+    }
+    if (support < VAD_WHISPER_RETENTION_SUPPORT_S - WHISPER_TIME_EPSILON_S) return false;
+    // Entries already sit above the high-band floor, so the weak witness needs only their spread,
+    // not the strong high-band threshold.
+    if (!(maxHbr - minHbr >= VAD_WHISPER_SPECTRAL_SPREAD_DB - WHISPER_TIME_EPSILON_S)) return false;
+    if (this.windowFloorDb !== null) {
+      return maxDb - this.windowFloorDb >= VAD_WHISPER_RETENTION_FLOOR_MARGIN_DB - WHISPER_TIME_EPSILON_S;
+    }
+    return true;
   }
 
   contiguousStart() {
@@ -411,10 +539,11 @@ export class VADWhisperDetector {
   enterNormalLocked() {
     this.candidate = null;
     this.whisperActive = false;
+    this.lowEvidenceSinceSeconds = null;
     this.entries = [];
   }
 
-  output(selected, supported, confirmedOnset) {
+  output(selected, supported, confirmedOnset, freshVote = false) {
     const stats = this.stats();
     const end = this.lastEndSeconds ?? 0;
     let phase = 'idle';
@@ -441,6 +570,10 @@ export class VADWhisperDetector {
       whisperPreferenceActive: this.preferenceActive,
       supportSeconds: stats.support,
       modulationLegs: stats.legs,
+      freshVote: freshVote && !this.normalLocked,
+      retentionActive: !this.normalLocked && (this.whisperActive || this.candidate !== null),
+      // Any phase. Holds source audio like retention, but never casts a vote.
+      retentionEvidence: this.retentionWitness(supported),
     };
   }
 }

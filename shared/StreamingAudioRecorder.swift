@@ -372,6 +372,8 @@ private final class VADContext: @unchecked Sendable {
     private var adaptiveCandidateStartSample: Int?
     // Source spans of undecided adaptive evidence, from first support through the onset decision.
     private var adaptiveProtectedSourceSpans: [SourceSampleSpan] = []
+    // Weak normal-lock audio. Pinned through trim, filter and stop, but never speech evidence and never a vote.
+    private var adaptiveRetentionSourceSpans: [SourceSampleSpan] = []
     private var adaptiveShadowOutput: VADGateOutput?
     private let sileroEvidenceProcessor: SileroEvidenceProcessor
     private var idleGapRunSamples = 0
@@ -681,6 +683,7 @@ private final class VADContext: @unchecked Sendable {
         adaptiveLatestDetectorOutput = nil
         adaptiveCandidateStartSample = nil
         adaptiveProtectedSourceSpans.removeAll()
+        adaptiveRetentionSourceSpans.removeAll()
         adaptiveShadowOutput = nil
     }
 
@@ -926,7 +929,9 @@ private final class VADContext: @unchecked Sendable {
         evidence == .strong || evidence == .continuing
     }
 
-    private func sileroGateOutput(evidence: VADEvidence) -> VADGateOutput {
+    // Adaptive frames pass the shadow DSP floor so peak-above-floor bookkeeping (retained gap,
+    // trailing silence, accumulator) sees real levels. Silero frames pass nil.
+    private func sileroGateOutput(evidence: VADEvidence, floorDb: Double? = nil) -> VADGateOutput {
         VADGateOutput(
             isSpeech: evidence == .strong || evidence == .continuing,
             evidence: evidence,
@@ -934,7 +939,7 @@ private final class VADContext: @unchecked Sendable {
             thresholdDb: 0,
             continuationThresholdDb: 0,
             silenceThresholdDb: 0,
-            floorDb: nil,
+            floorDb: floorDb,
             floorConverged: false,
             dynamicsSpreadDb: nil,
             shortSpreadDb: nil,
@@ -980,7 +985,8 @@ private final class VADContext: @unchecked Sendable {
         frameStartSamples: Int,
         sileroEvidence: VADEvidence?,
         endpointActive: Bool,
-        endpointOnsetPending: Bool
+        endpointOnsetPending: Bool,
+        floorDb: Double?
     ) -> VADEvidence {
         guard let whisperDetector else { return .silence }
         var selected = VADEvidence.silence
@@ -996,14 +1002,17 @@ private final class VADContext: @unchecked Sendable {
                 frameDb: frameDb,
                 highBandRatioDb: highBandRatioDb,
                 sileroEvidence: sileroEvidence,
-                endpointActive: endpointActive
+                endpointActive: endpointActive,
+                floorDb: floorDb
             )
             adaptiveLatestDetectorOutput = output
             // Candidate and onset times are session-timeline seconds; store them as session samples.
             // The candidate start is state, so the latest subframe decides it.
             adaptiveCandidateStartSample = output.candidateStartSeconds.map { Int(($0 * 16_000.0).rounded()) }
-            // A confirmed whisper frame counts as strong only while the endpoint is still in onset.
-            var evidence = output.selectedEvidence
+            // Only Silero votes (normal lock) and fresh whisper witnesses reach the endpoint. A
+            // provisional candidate or bridge-only frame keeps its source range through retention.
+            var evidence = Self.adaptiveEndpointVote(output)
+            // A fresh confirmed whisper frame counts as strong only while the endpoint is still in onset.
             if evidence == .continuing, output.phase == .whisper, endpointOnsetPending {
                 evidence = .strong
             }
@@ -1013,10 +1022,19 @@ private final class VADContext: @unchecked Sendable {
         }
         if adaptiveLatestDetectorOutput?.phase == .idle {
             // A rejected or finished candidate releases its protected window without marking speech.
+            // Retention pins survive idle so they accumulate across idle frames; clearRetainedGap releases them.
             adaptiveProtectedSourceSpans.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
         }
         adaptiveSelectedEvidence = selected
         return selected
+    }
+
+    // Normal-lock output carries Silero evidence; whisper output votes only when the witness is fresh.
+    private static func adaptiveEndpointVote(_ output: VADWhisperDetectorOutput) -> VADEvidence {
+        if output.phase == .normal || output.freshVote {
+            return output.selectedEvidence
+        }
+        return .silence
     }
 
     private static func adaptiveEvidenceRank(_ evidence: VADEvidence) -> Int {
@@ -1206,9 +1224,10 @@ private final class VADContext: @unchecked Sendable {
                 frameStartSamples: frameStartSamples,
                 sileroEvidence: sileroDecision?.evidence,
                 endpointActive: previousEndpointState != .idle,
-                endpointOnsetPending: previousEndpointState == .onsetPending
+                endpointOnsetPending: previousEndpointState == .onsetPending,
+                floorDb: shadow.floorDb
             )
-            output = sileroGateOutput(evidence: selected)
+            output = sileroGateOutput(evidence: selected, floorDb: shadow.floorDb)
         } else if usesSileroEvidence {
             gateOutput = nil
             adaptiveShadowOutput = nil
@@ -1259,7 +1278,10 @@ private final class VADContext: @unchecked Sendable {
                 floorDb: output.floorDb
             )
             if usesAdaptiveEvidence {
-                protectAdaptiveDecisionWindow(throughSample: frameStartSamples + frameLength)
+                protectAdaptiveDecisionWindow(
+                    frameStartSample: frameStartSamples,
+                    frameEndSample: frameStartSamples + frameLength
+                )
             }
         } else {
             if accumulatorSampleCount == 0 {
@@ -1369,7 +1391,9 @@ private final class VADContext: @unchecked Sendable {
                 qualificationState = qualification.state
             }
 
-            if endpointEvidence == .silence {
+            // Retention frames keep their vote (endpointEvidence is unchanged) but are excluded from
+            // the trailing-silence run, so trim and stop cannot cut them.
+            if endpointEvidence == .silence && adaptiveLatestDetectorOutput?.retentionEvidence != true {
                 contiguousTrailingSilenceSamples += frameLength
                 contiguousTrailingSilenceMinimumDb = min(
                     contiguousTrailingSilenceMinimumDb ?? frameDb,
@@ -1428,8 +1452,14 @@ private final class VADContext: @unchecked Sendable {
                     machineIsIdle: accumulatorSampleCount == frameLength
                 )
             }
+            // Retention frames are pinned out of the trailing-silence run, so trim cannot cut them.
+            // They still advance the endpoint silence counter, so finalization timing is unchanged.
             if output.isSpeech {
                 silenceSamples = 0
+            } else {
+                silenceSamples += frameLength
+            }
+            if output.isSpeech || adaptiveLatestDetectorOutput?.retentionEvidence == true {
                 contiguousTrailingSilenceSamples = 0
                 contiguousTrailingSilenceMinimumDb = nil
                 contiguousTrailingSilencePeakAboveFloorDb = nil
@@ -1445,7 +1475,6 @@ private final class VADContext: @unchecked Sendable {
                         contiguousTrailingSilencePeakAboveFloorDb = peakAboveFloorDb
                     }
                 }
-                silenceSamples += frameLength
             }
             decisionSilenceSamples = Double(silenceSamples)
             if silenceSamples >= silenceThresholdSamples {
@@ -1555,7 +1584,8 @@ private final class VADContext: @unchecked Sendable {
                     clearRetainedGap()
                 }
             } else if !retainedGapHasSpeechEvidence {
-                // Undecided adaptive evidence keeps the gap until its onset decision resolves.
+                // Undecided candidate evidence keeps the gap until its onset decision resolves. Retention
+                // pins do not block shedding, so an overflowing idle gap stays bounded.
                 if adaptiveProtectedSourceSpans.isEmpty {
                     shedRetainedGap()
                 }
@@ -1764,8 +1794,9 @@ private final class VADContext: @unchecked Sendable {
             evidenceSpans = gapSourceSpans
         }
         // Protected spans are undecided, not speech, so they keep PCM without marking evidence.
+        // Retention spans are pinned the same way, but they stay out of the evidence list.
         let keptSourceSpans = normalizedSourceSpans(
-            preRollSpans + evidenceSpans + adaptiveProtectedSourceSpans
+            preRollSpans + evidenceSpans + adaptiveProtectedSourceSpans + adaptiveRetentionSourceSpans
         )
         for span in gapSourceSpans {
             for filteredSpan in uncoveredSourceSpans(
@@ -1835,9 +1866,22 @@ private final class VADContext: @unchecked Sendable {
     // decision, so gap shedding and filtering cannot discard it. Leaving the candidate phase decides it:
     // a confirmed onset (whisper or normal) makes the span speech evidence, and a rejection (idle) has
     // already dropped it in runAdaptiveDetector.
-    private func protectAdaptiveDecisionWindow(throughSample endSample: Int) {
-        guard let phase = adaptiveLatestDetectorOutput?.phase else { return }
-        if phase == .candidate {
+    // Bridge frames (retention without a fresh witness) protect their own source range but do not
+    // promote pending spans: only a fresh whisper witness or normal Silero lock confirms speech.
+    private func protectAdaptiveDecisionWindow(frameStartSample: Int, frameEndSample endSample: Int) {
+        guard let output = adaptiveLatestDetectorOutput else { return }
+        if output.retentionEvidence {
+            // Weak witness holds this frame's audio in every phase. It is not promoted to speech evidence.
+            let startSample = max(frameStartSample, retainedGapStartSessionSamples ?? frameStartSample)
+            if endSample > startSample {
+                appendAdaptiveRetentionSpan(SourceSampleSpan(startSample: startSample, endSample: endSample))
+            }
+        }
+        if output.phase == .normal || output.freshVote {
+            if !adaptiveProtectedSourceSpans.isEmpty {
+                promoteProtectedAdaptiveSpansToEvidence()
+            }
+        } else if output.phase == .candidate {
             guard let windowStart = adaptiveCandidateStartSample else { return }
             let startSample = max(windowStart, retainedGapStartSessionSamples ?? windowStart)
             guard endSample > startSample else { return }
@@ -1845,8 +1889,34 @@ private final class VADContext: @unchecked Sendable {
                 SourceSampleSpan(startSample: startSample, endSample: endSample),
                 to: &adaptiveProtectedSourceSpans
             )
-        } else if !adaptiveProtectedSourceSpans.isEmpty, phase != .idle {
-            promoteProtectedAdaptiveSpansToEvidence()
+        } else if output.retentionActive {
+            let startSample = max(frameStartSample, retainedGapStartSessionSamples ?? frameStartSample)
+            guard endSample > startSample else { return }
+            appendSourceSpan(
+                SourceSampleSpan(startSample: startSample, endSample: endSample),
+                to: &adaptiveProtectedSourceSpans
+            )
+        }
+    }
+
+    // Retention spans are capped at one noise window. The oldest pins drop first, so a long
+    // stationary noise run cannot pin a whole gap.
+    private func appendAdaptiveRetentionSpan(_ span: SourceSampleSpan) {
+        appendSourceSpan(span, to: &adaptiveRetentionSourceSpans)
+        var excess = adaptiveRetentionSourceSpans.reduce(0) { $0 + ($1.endSample - $1.startSample) }
+            - maxNoiseSamples
+        while excess > 0, let oldest = adaptiveRetentionSourceSpans.first {
+            let size = oldest.endSample - oldest.startSample
+            if size <= excess {
+                adaptiveRetentionSourceSpans.removeFirst()
+                excess -= size
+            } else {
+                adaptiveRetentionSourceSpans[0] = SourceSampleSpan(
+                    startSample: oldest.startSample + excess,
+                    endSample: oldest.endSample
+                )
+                excess = 0
+            }
         }
     }
 
@@ -1883,6 +1953,7 @@ private final class VADContext: @unchecked Sendable {
     private func clearRetainedGap() {
         retainedGapBuffer.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
         adaptiveProtectedSourceSpans.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
+        adaptiveRetentionSourceSpans.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
         retainedGapSourceSpans.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
         retainedGapSpeechEvidenceSourceSpans.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
         retainedGapStartSessionSamples = nil

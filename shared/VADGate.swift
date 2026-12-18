@@ -139,6 +139,14 @@ struct VADWhisperDetectorOutput {
     let whisperPreferenceActive: Bool
     let supportSeconds: Double
     let modulationLegs: Int
+    // True only when this frame's whisper evidence is a speech vote (confirmed onset or
+    // a witnessed continuation). Provisional runs and bridge-only frames set it false.
+    let freshVote: Bool
+    // True while the detector holds a candidate or whisper run, so the recorder keeps
+    // its source range without counting it as speech.
+    let retentionActive: Bool
+    // Normal lock only. Holds source audio like retentionActive, but never casts a vote.
+    let retentionEvidence: Bool
 }
 
 // Pure, bounded whisper evidence beside the DSP gate. Mirrors VADWhisperDetector in
@@ -161,6 +169,15 @@ final class VADWhisperDetector: @unchecked Sendable {
     static let minLegs = 2
     static let onsetConfirmSeconds = 0.20
     static let preferenceExpirySeconds = 5.0
+    // With a supplied floor, the ceiling gate is replaced by a joint witness: elevated
+    // samples sit at least peakContrastDb above the floor, and lowEvidenceHandoffSeconds
+    // is the uninterrupted low-Silero time required before a locked normal run may hand off.
+    static let peakContrastDb = 8.0
+    static let lowEvidenceHandoffSeconds = 0.20
+    // Weak retention witness for normal lock: changing spectral shape with the envelope above
+    // the floor. It needs neither crest lobes nor a confirmed onset, and it never casts a vote.
+    static let retentionSupportSeconds = 0.08
+    static let retentionFloorMarginDb = 4.0
     static let maximumEntries = 512
     private static let timeEpsilon = 1e-9
 
@@ -190,6 +207,10 @@ final class VADWhisperDetector: @unchecked Sendable {
     private var whisperActive = false
     private var preferenceActive = false
     private var lastWitnessSeconds: Double?
+    // Floor supplied with the latest frame; nil selects the fixed-ceiling gate.
+    private var windowFloorDb: Double?
+    // Start of the current uninterrupted low-Silero run while normal speech is locked.
+    private var lowEvidenceSinceSeconds: Double?
 
     init(
         whisperHighBandRatioDb: Double = -8.0,
@@ -213,7 +234,8 @@ final class VADWhisperDetector: @unchecked Sendable {
         frameDb: Double,
         highBandRatioDb: Double,
         sileroEvidence: VADEvidence? = nil,
-        endpointActive: Bool = false
+        endpointActive: Bool = false,
+        floorDb: Double? = nil
     ) -> VADWhisperDetectorOutput {
         os_unfair_lock_lock(&unfairLock)
         defer { os_unfair_lock_unlock(&unfairLock) }
@@ -233,9 +255,21 @@ final class VADWhisperDetector: @unchecked Sendable {
             latestEvidence = sileroEvidence
         }
 
+        // A finite floor replaces the fixed ceiling with the relative joint witness. A
+        // missing or nonfinite floor keeps the conservative fixed ceiling. Switching
+        // between the two modes drops the window, so the gates never mix.
+        let relativeFloor: Double? = (floorDb?.isFinite ?? false) ? floorDb : nil
+        if (windowFloorDb == nil) != (relativeFloor == nil) {
+            entries.removeAll(keepingCapacity: true)
+            candidate = nil
+            whisperActive = false
+        }
+        windowFloorDb = relativeFloor
+
         let highBandFloorDb = highBandRatioThresholdDb - Self.highBandFloorBelowThresholdDb
-        let supported = frameDb.isFinite && highBandRatioDb.isFinite &&
-            frameDb >= Self.levelMinDb && frameDb <= Self.levelMaxDb &&
+        let levelAccepted = frameDb.isFinite && frameDb >= Self.levelMinDb &&
+            (relativeFloor != nil || frameDb <= Self.levelMaxDb)
+        let supported = levelAccepted && highBandRatioDb.isFinite &&
             highBandRatioDb >= highBandFloorDb
         if supported {
             entries.append(Entry(startSeconds: start, endSeconds: end, db: frameDb, hbrDb: highBandRatioDb))
@@ -243,18 +277,42 @@ final class VADWhisperDetector: @unchecked Sendable {
         }
         pruneLocked(now: end)
 
-        // Strong Silero locks normal speech. The lock releases only when the endpoint
-        // is idle and Silero is no longer strong, which covers failed normal onsets.
+        // Strong Silero locks normal speech and clears competing whisper state at once.
         if latestEvidence == .strong {
             normalLocked = true
             preferenceActive = false
-        } else if !endpointActive {
-            normalLocked = false
-        }
-        if normalLocked {
             enterNormalLocked()
             return outputLocked(selected: latestEvidence, supported: supported, confirmedOnset: nil)
         }
+        // Idle endpoints release the lock, which covers failed normal onsets.
+        if normalLocked && !endpointActive {
+            normalLocked = false
+        }
+        if normalLocked {
+            // Low Silero while locked: only time and structure since confidence fell count.
+            // A handoff needs that low run to last lowEvidenceHandoffSeconds and a fresh
+            // confirmed witness. Transient dips, missing updates and bridge-only frames
+            // cannot unlock.
+            let since = lowEvidenceSinceSeconds ?? start
+            lowEvidenceSinceSeconds = since
+            let handoffWitness = isWitnessLocked(supported: supported, end: end, required: Self.onsetSupportSeconds)
+            if handoffWitness && end - since >= Self.lowEvidenceHandoffSeconds - Self.timeEpsilon {
+                normalLocked = false
+                lowEvidenceSinceSeconds = nil
+                candidate = nil
+                whisperActive = true
+                preferenceActive = true
+                lastWitnessSeconds = end
+                let onset = max(since, contiguousStartLocked() ?? since)
+                return outputLocked(selected: .strong, supported: supported, confirmedOnset: onset, freshVote: true)
+            }
+            return outputLocked(
+                selected: latestEvidence,
+                supported: supported,
+                confirmedOnset: nil
+            )
+        }
+        lowEvidenceSinceSeconds = nil
 
         if !whisperActive, preferenceActive, let lastWitness = lastWitnessSeconds,
            end - lastWitness > Self.preferenceExpirySeconds {
@@ -307,7 +365,15 @@ final class VADWhisperDetector: @unchecked Sendable {
                 selected = .silence
             }
         }
-        return outputLocked(selected: selected, supported: supported, confirmedOnset: confirmedOnset)
+        // A vote needs a confirmed onset or a witnessed continuation. A provisional
+        // candidate keeps its range through retention and casts no speech vote.
+        let freshVote = witness && (selected == .strong || selected == .continuing)
+        return outputLocked(
+            selected: selected,
+            supported: supported,
+            confirmedOnset: confirmedOnset,
+            freshVote: freshVote
+        )
     }
 
     private func resetLocked() {
@@ -320,11 +386,14 @@ final class VADWhisperDetector: @unchecked Sendable {
         whisperActive = false
         preferenceActive = false
         lastWitnessSeconds = nil
+        windowFloorDb = nil
+        lowEvidenceSinceSeconds = nil
     }
 
     private func enterNormalLocked() {
         candidate = nil
         whisperActive = false
+        lowEvidenceSinceSeconds = nil
         entries.removeAll(keepingCapacity: true)
     }
 
@@ -352,6 +421,9 @@ final class VADWhisperDetector: @unchecked Sendable {
     // high-band threshold, the window's high-band ratio spans at least spectralSpreadDb,
     // and its level spans at least levelSpreadDb. Noise windows stay under the level spread.
     private func shapeVariedLocked() -> Bool {
+        if let floor = windowFloorDb {
+            return relativeShapeLocked(floor: floor)
+        }
         var maxHbr = -Double.infinity
         var minHbr = Double.infinity
         var maxDb = -Double.infinity
@@ -367,6 +439,59 @@ final class VADWhisperDetector: @unchecked Sendable {
             maxDb - minDb >= Self.levelSpreadDb - Self.timeEpsilon
     }
 
+    // Relative witness used when a floor is supplied. The window must reach peakContrastDb
+    // above the floor with a levelSpreadDb spread. Crest samples sit within levelSpreadDb of
+    // the window peak and above the floor, so a trough below the peak separates lobes even
+    // when speech never drops back to the floor. At least minLegs crest lobes of
+    // minLegSeconds must exist, an elevated sample must reach the high-band threshold, and
+    // the lobes' mean high-band ratios must differ by spectralSpreadDb. Flat spectra,
+    // identical periodic cycles and isolated impulses leave too few or too similar lobes.
+    private func relativeShapeLocked(floor: Double) -> Bool {
+        var maxDb = -Double.infinity
+        var minDb = Double.infinity
+        for entry in entries {
+            maxDb = max(maxDb, entry.db)
+            minDb = min(minDb, entry.db)
+        }
+        guard maxDb - floor >= Self.peakContrastDb - Self.timeEpsilon,
+              maxDb - minDb >= Self.levelSpreadDb - Self.timeEpsilon else { return false }
+
+        let elevatedDb = floor + Self.peakContrastDb
+        let crestDb = max(elevatedDb, maxDb - Self.levelSpreadDb)
+        var lobeCount = 0
+        var lobeMinHbr = Double.infinity
+        var lobeMaxHbr = -Double.infinity
+        var maxElevatedHbr = -Double.infinity
+        var runSeconds = 0.0
+        var runWeightedHbr = 0.0
+        func closeRun() {
+            if runSeconds >= Self.minLegSeconds - Self.timeEpsilon {
+                let meanHbr = runWeightedHbr / runSeconds
+                lobeCount += 1
+                lobeMinHbr = min(lobeMinHbr, meanHbr)
+                lobeMaxHbr = max(lobeMaxHbr, meanHbr)
+            }
+            runSeconds = 0
+            runWeightedHbr = 0
+        }
+        for entry in entries {
+            if entry.db >= elevatedDb - Self.timeEpsilon {
+                maxElevatedHbr = max(maxElevatedHbr, entry.hbrDb)
+            }
+            if entry.db >= crestDb - Self.timeEpsilon {
+                let duration = entry.endSeconds - entry.startSeconds
+                runSeconds += duration
+                runWeightedHbr += entry.hbrDb * duration
+            } else {
+                closeRun()
+            }
+        }
+        closeRun()
+        return maxElevatedHbr >= highBandRatioThresholdDb - Self.timeEpsilon &&
+            lobeCount >= Self.minLegs &&
+            lobeMaxHbr - lobeMinHbr >= Self.spectralSpreadDb - Self.timeEpsilon
+    }
+
     private func isWitnessLocked(supported: Bool, end: Double, required: Double) -> Bool {
         guard supported else { return false }
         let stats = statsLocked()
@@ -375,6 +500,29 @@ final class VADWhisperDetector: @unchecked Sendable {
               stats.shapeVaried,
               let lastLeg = stats.lastLegSeconds else { return false }
         return end - lastLeg <= bridgeSeconds + Self.timeEpsilon
+    }
+
+    // Retention-only witness for normal lock. The current frame must be supported and the window
+    // must hold enough support and a high-band spread. With a floor, the envelope must also rise
+    // above it. No crest lobes or strong high-band frame are needed. Used only to hold source audio.
+    private func retentionWitnessLocked(supported: Bool) -> Bool {
+        guard supported else { return false }
+        var support = 0.0
+        var maxHbr = -Double.infinity
+        var minHbr = Double.infinity
+        var maxDb = -Double.infinity
+        for entry in entries {
+            support += entry.endSeconds - entry.startSeconds
+            maxHbr = max(maxHbr, entry.hbrDb)
+            minHbr = min(minHbr, entry.hbrDb)
+            maxDb = max(maxDb, entry.db)
+        }
+        guard support >= Self.retentionSupportSeconds - Self.timeEpsilon else { return false }
+        guard maxHbr - minHbr >= Self.spectralSpreadDb - Self.timeEpsilon else { return false }
+        if let floor = windowFloorDb {
+            return maxDb - floor >= Self.retentionFloorMarginDb - Self.timeEpsilon
+        }
+        return true
     }
 
     // Start of the contiguous supported run that ends at the newest entry; gaps
@@ -450,7 +598,8 @@ final class VADWhisperDetector: @unchecked Sendable {
     private func outputLocked(
         selected: VADEvidence,
         supported: Bool,
-        confirmedOnset: Double?
+        confirmedOnset: Double?,
+        freshVote: Bool = false
     ) -> VADWhisperDetectorOutput {
         let stats = statsLocked()
         let end = lastEndSeconds ?? 0
@@ -482,7 +631,11 @@ final class VADWhisperDetector: @unchecked Sendable {
             stopCandidateAccepted: stopCandidateAccepted,
             whisperPreferenceActive: preferenceActive,
             supportSeconds: stats.support,
-            modulationLegs: stats.legs
+            modulationLegs: stats.legs,
+            freshVote: freshVote && !normalLocked,
+            retentionActive: !normalLocked && (whisperActive || candidate != nil),
+            // Any phase. Holds source audio like retention, but never casts a vote.
+            retentionEvidence: retentionWitnessLocked(supported: supported)
         )
     }
 }

@@ -16,6 +16,7 @@ function makeHarness({
   maxNoiseSamples = 6 * 16_000,
   diskWriteFailureAfterSamples = null,
   recorderOverrides = {},
+  gateConfig = { mode: 'static', staticRms: 0.025 },
   onEvent,
 }) {
   return makeRecorderHarness({
@@ -31,7 +32,7 @@ function makeHarness({
     minChunkSamples: 0,
     minSpeechSamples: 0,
     maxNoiseSamples,
-    gateConfig: { mode: 'static', staticRms: 0.025 },
+    gateConfig,
     recorderConfig: {
       vadSource: profile,
       sileroStartThreshold: 0.45,
@@ -464,16 +465,87 @@ describe('adaptive VAD live, retention, stop and fallback', () => {
     assert.equal(harness.effectiveVADSource, 'adaptive');
   });
 
+  it('floor: the whisper detector receives the shadow DSP floor after priming', () => {
+    const events = [];
+    // The relative floor needs the adaptive DSP gate; the static gate reports no floor by design.
+    const harness = makeAdaptiveHarness(events, {
+      gateConfig: {
+        mode: 'adaptive',
+        adaptiveDeltaDb: 10,
+        adaptiveContinuationDeltaDb: 6,
+        adaptiveSilenceDeltaDb: 3,
+        adaptiveAbsoluteSpeechFloorDb: -80,
+      },
+    });
+    const detector = harness.whisperDetector;
+    const seenFloors = [];
+    const originalProcess = detector.process.bind(detector);
+    detector.process = input => {
+      seenFloors.push(input.floorDb ?? null);
+      return originalProcess(input);
+    };
+    // Quiet lead-in seeds the DSP floor before the whisper run.
+    for (let index = 0; index < 100; index += 1) harness.drive(-80, FRAME_MS / 1_000);
+    driveWhisper(harness, 60);
+
+    assert.ok(seenFloors.length > 0, 'the detector must be called for every adaptive slice');
+    assert.ok(seenFloors.every(floor => floor === null || Number.isFinite(floor)), 'floors must be finite or absent');
+    assert.ok(seenFloors.some(floor => Number.isFinite(floor)), 'a finite DSP floor must reach the detector');
+  });
+
+  // Pause control: 1 s silence, then 60 frames (600 ms, 2.1–2.7 s into the pause) of either
+  // structured whisper or constant matched-level noise, then 300 ms silence before stop.
+  function driveResumptionPause(harness, kind) {
+    for (let index = 0; index < 210; index += 1) harness.drive(-80, FRAME_MS / 1_000);
+    for (let index = 0; index < 60; index += 1) {
+      if (kind === 'whisper') {
+        const upperHalf = Math.floor(index / 4) % 2 === 1;
+        harness.drive(upperHalf ? -62 : -70, FRAME_MS / 1_000, {
+          highBandRatioDb: upperHalf ? -16 : -8,
+        });
+      } else {
+        harness.drive(-62, FRAME_MS / 1_000, { highBandRatioDb: -8 });
+      }
+    }
+    for (let index = 0; index < 30; index += 1) harness.drive(-80, FRAME_MS / 1_000);
+  }
+
+  it('pause: structured resumption at 2.1–2.7 s is kept while matched noise at those offsets is not', () => {
+    const overlapsWindow = event => event.s0 < 2_700 && event.s1 > 2_100;
+
+    const whisperEvents = [];
+    const whisperHarness = makeAdaptiveHarness(whisperEvents, { trimTrailingSilenceOnStopEnabled: true });
+    driveResumptionPause(whisperHarness, 'whisper');
+    stopHarness(whisperHarness, whisperEvents);
+    assert.ok(
+      emitEvents(whisperEvents).some(overlapsWindow),
+      'structured resumption must be emitted from the 2.1–2.7 s window',
+    );
+
+    const noiseEvents = [];
+    const noiseHarness = makeAdaptiveHarness(noiseEvents, { trimTrailingSilenceOnStopEnabled: true });
+    driveResumptionPause(noiseHarness, 'noise');
+    stopHarness(noiseHarness, noiseEvents);
+    assert.equal(
+      emitEvents(noiseEvents).some(overlapsWindow),
+      false,
+      'matched-level noise at the same offsets must not be delivered',
+    );
+  });
+
   it('retention: a pending whisper candidate keeps its lookback under a tight gap cap', () => {
     const events = [];
     // 200 ms cap: the gap overflows during the pending candidate, which must not shed it.
+    // Votes come only from fresh witnesses, so the run must carry 70 ms of consecutive onset
+    // support after confirmation; bridge-only frames cannot earn it.
+    const retentionWhisperFrames = 60;
     const harness = makeAdaptiveHarness(events, { maxNoiseSamples: 3_200 });
-    driveWhisper(harness, WHISPER_FRAMES);
+    driveWhisper(harness, retentionWhisperFrames);
     const endpointEmission = driveUntilEndpointSilence(harness, events);
 
     assert.ok(endpointEmission, 'whisper speech must end at the endpoint');
     assert.ok(
-      endpointEmission.n >= WHISPER_FRAMES * 160,
+      endpointEmission.n >= retentionWhisperFrames * 160,
       `endpoint emitted ${endpointEmission.n} samples; expected the whole whisper run`,
     );
   });
@@ -604,6 +676,103 @@ describe('adaptive VAD live, retention, stop and fallback', () => {
       harness.adaptivePhase === 'candidate' || harness.adaptiveProtectedSourceSpans.length === 0,
       'a decided candidate must be promoted out of the protected set exactly once',
     );
+  });
+
+  function whisperFrame(harness, index) {
+    const upperHalf = Math.floor(index / 4) % 2 === 1;
+    harness.drive(upperHalf ? -62 : -70, FRAME_MS / 1_000, {
+      highBandRatioDb: upperHalf ? -16 : -8,
+    });
+  }
+
+  function spanCovers(spans, sample) {
+    return spans.some(span => span.startSample < sample && span.endSample >= sample);
+  }
+
+  it('retention: a weak witness in the gap pins its own frame outside the normal lock, and pins survive idle frames', () => {
+    const events = [];
+    const harness = makeAdaptiveHarness(events);
+    for (let index = 0; index < 10; index += 1) harness.drive(-80, FRAME_MS / 1_000);
+    const pinnedFrameEnds = [];
+    for (let index = 0; index < 60; index += 1) {
+      const gapBefore = harness.retainedGapSamples;
+      whisperFrame(harness, index);
+      const output = harness.adaptiveLatestDetectorOutput;
+      const frameEnd = harness.sessionElapsedSamples;
+      // Only gap frames are protected; accumulated frames are already held by the chunk.
+      const frameInGap = harness.retainedGapSamples === gapBefore + FRAME_MS * 16;
+      if (frameInGap && output?.retentionEvidence && output.phase !== 'normal') {
+        pinnedFrameEnds.push(frameEnd);
+        assert.ok(
+          spanCovers(harness.adaptiveRetentionSourceSpans, frameEnd),
+          `weak witness in ${output.phase} must pin its gap frame`,
+        );
+      }
+    }
+    assert.ok(
+      pinnedFrameEnds.length > 0,
+      'the whisper run must produce weak witness frames in the gap outside the normal lock',
+    );
+    // Quiet idle frames must not wipe pins while the gap they belong to is still held.
+    for (let index = 0; index < 20; index += 1) harness.drive(-80, FRAME_MS / 1_000);
+    if (harness.retainedGapSamples > 0 && harness.retainedGapStartSessionSamples !== null) {
+      const currentGapStart = harness.retainedGapStartSessionSamples;
+      for (const frameEnd of pinnedFrameEnds.filter(sample => sample > currentGapStart)) {
+        assert.ok(
+          spanCovers(harness.adaptiveRetentionSourceSpans, frameEnd),
+          `pin ending at ${frameEnd} was wiped by idle frames while its gap is held`,
+        );
+      }
+    }
+  });
+
+  it('retention: a long whisper-shaped run pins at most one noise window', () => {
+    const harness = makeAdaptiveHarness([], { maxNoiseSamples: 3_200 });
+    let peakPinned = 0;
+    for (let index = 0; index < 200; index += 1) {
+      whisperFrame(harness, index);
+      peakPinned = Math.max(peakPinned, sumSpanSamples(harness.adaptiveRetentionSourceSpans));
+      assertSpansDisjoint(harness.adaptiveRetentionSourceSpans, 'retention');
+    }
+    assert.ok(peakPinned > 0, 'the whisper run must pin retention audio');
+    assert.ok(peakPinned <= 3_200, `retention pinned ${peakPinned} samples; the cap is one noise window`);
+  });
+
+  it('retention: quiet and constant matched-level noise pin nothing; only structured weak frames do', () => {
+    const quiet = makeAdaptiveHarness([]);
+    let quietPinned = 0;
+    for (let index = 0; index < 300; index += 1) {
+      quiet.drive(-80, FRAME_MS / 1_000);
+      quietPinned = Math.max(quietPinned, sumSpanSamples(quiet.adaptiveRetentionSourceSpans));
+    }
+    assert.equal(quietPinned, 0, 'quiet audio must not pin retention');
+
+    // Constant level and high-band ratio: no spectral spread, so no weak witness.
+    const noise = makeAdaptiveHarness([]);
+    let noisePinned = 0;
+    for (let index = 0; index < 300; index += 1) {
+      noise.drive(-62, FRAME_MS / 1_000, { highBandRatioDb: -8 });
+      noisePinned = Math.max(noisePinned, sumSpanSamples(noise.adaptiveRetentionSourceSpans));
+    }
+    assert.equal(noisePinned, 0, 'constant noise must not pin retention');
+  });
+
+  it('emit: retained ranges are emitted once, in order, without overlap', () => {
+    const events = [];
+    const harness = makeAdaptiveHarness(events, { maxNoiseSamples: 3_200 });
+    for (let index = 0; index < 10; index += 1) harness.drive(-80, FRAME_MS / 1_000);
+    driveWhisper(harness, 60);
+    driveUntilEndpointSilence(harness, events);
+    stopHarness(harness, events);
+
+    const emissions = emitEvents(events);
+    assert.ok(emissions.length > 0, 'the whisper run must emit');
+    for (let index = 1; index < emissions.length; index += 1) {
+      assert.ok(
+        emissions[index].sourceStartSample >= emissions[index - 1].sourceEndSample,
+        `emission ${index} overlaps the previous emitted range`,
+      );
+    }
   });
 });
 
@@ -760,5 +929,34 @@ describe('adaptive VAD variable callbacks and spectral shape', () => {
       stopEmissions.some(event => event.n > 0),
       'an accepted pending candidate must reach the stop flush',
     );
+  });
+});
+
+describe('endpoint emit keeps adaptive protected pins (Swift parity)', () => {
+  it('carries adaptive protected pins across the endpoint gap clear', () => {
+    const events = [];
+    const harness = makeHarness({
+      profile: 'dsp',
+      diskRecovery: false,
+      trimTrailingSilenceOnStopEnabled: false,
+      onEvent: event => events.push(event),
+    });
+    driveFrames(harness, 'dsp', 'speech', 80);
+    const pin = {
+      startSample: harness.sessionElapsedSamples,
+      endSample: harness.sessionElapsedSamples + 160,
+    };
+    harness.adaptiveProtectedSourceSpans.push({ ...pin });
+
+    const previousEndpointCount = endpointEmissions(events).length;
+    let silenceFrames = 0;
+    while (endpointEmissions(events).length === previousEndpointCount && silenceFrames < 250) {
+      driveFrames(harness, 'dsp', 'silence', 1);
+      silenceFrames += 1;
+    }
+    assert.equal(endpointEmissions(events).length, previousEndpointCount + 1,
+      'endpoint must emit before the pin is checked');
+    assert.deepEqual(harness.adaptiveProtectedSourceSpans, [pin],
+      'the emit must not drop protected pins that Swift keeps');
   });
 });
