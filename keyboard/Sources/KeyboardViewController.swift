@@ -167,7 +167,11 @@ class KeyboardViewController: UIInputViewController {
         let current = captured.generation === traceCaptureGeneration
             && captured.dictationID == tracePendingDictationID
         let wireAttribution = KeystrokeTraceAttribution(dictationID: current ? captured.dictationID : nil)
+        let traceStart = DispatchTime.now().uptimeNanoseconds
         keystrokeTrace.append(event, attribution: wireAttribution, flushAt: boundary)
+        keystrokeCostProfiler.recordTraceAppend(
+            DispatchTime.now().uptimeNanoseconds - traceStart
+        )
     }
 
     private func startKeystrokeTraceCapture() {
@@ -301,6 +305,15 @@ class KeyboardViewController: UIInputViewController {
         contextTarget: InputTarget? = nil,
         flushAt boundary: KeystrokeTraceFlushBoundary? = nil
     ) {
+        // Times the whole call, including the secure-input redaction marker, so
+        // the reported cost is what a keystroke actually pays for trace capture.
+        let captureStart = DispatchTime.now().uptimeNanoseconds
+        defer {
+            keystrokeCostProfiler.recordTraceKeyCapture(
+                DispatchTime.now().uptimeNanoseconds - captureStart
+            )
+        }
+
         let captureTarget = contextTarget ?? inputTarget
         guard !isTraceInputSecure(for: captureTarget) else {
             appendTraceRedactionMarker(flushAt: boundary)
@@ -311,8 +324,13 @@ class KeyboardViewController: UIInputViewController {
         let contextAfter: String?
         switch captureTarget {
         case .hostApp:
+            // Cross-process IPC to the host app; the dominant cost in this path.
+            let readStart = DispatchTime.now().uptimeNanoseconds
             contextBefore = textDocumentProxy.documentContextBeforeInput
             contextAfter = textDocumentProxy.documentContextAfterInput
+            keystrokeCostProfiler.recordTraceContextRead(
+                DispatchTime.now().uptimeNanoseconds - readStart
+            )
         case .emojiSearch:
             contextBefore = keyboardView?.emojiSearchOverlay.searchField.text
             contextAfter = nil
@@ -349,6 +367,7 @@ class KeyboardViewController: UIInputViewController {
     private var keyboardView: KeyboardView!
 
     private let keystrokeTrace = KeyboardKeystrokeTrace.shared
+    private let keystrokeCostProfiler = KeystrokeCostProfiler()
     private var traceRecordedPredictionStackLoaded = false
     private var traceRecordedTrigramLoaded = false
     private var lastTraceInputWasSecure = false
@@ -862,6 +881,7 @@ class KeyboardViewController: UIInputViewController {
         }
         traceCaptureGeneration = nil
         tracePendingDictationID = nil
+        keystrokeCostProfiler.emitSummaryIfSampled()
         keystrokeTrace.stopCapture()
         shedPredictionEngine()
 
@@ -2527,6 +2547,15 @@ class KeyboardViewController: UIInputViewController {
 
 extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardView(_ view: KeyboardView, didPerform action: KeyAction) {
+        // Funnel for ordinary key presses. The defer also covers any future
+        // early return, so a press is never silently omitted from the window.
+        let keystrokeStart = DispatchTime.now().uptimeNanoseconds
+        defer {
+            keystrokeCostProfiler.recordKeystroke(
+                DispatchTime.now().uptimeNanoseconds - keystrokeStart
+            )
+        }
+
         switch action {
         case .insertText(let s):
             let isTriggerPunct = SharedConfig.Defaults.autocorrectTriggerPunctuation.contains(s)
