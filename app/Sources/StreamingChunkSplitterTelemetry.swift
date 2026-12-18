@@ -176,6 +176,12 @@ final class StreamingChunkSplitterTelemetry: @unchecked Sendable, VADTelemetrySi
                 item["ts"] = frame.physicalTrailingSilenceSamples
                 if let probability = frame.sileroRawProbability { item["pr"] = probability }
                 if let probability = frame.sileroSmoothedProbability { item["pm"] = probability }
+                // Adaptive-only diagnostics. JSONSerialization rejects non-finite doubles, so skip them.
+                if let phase = frame.adaptivePhase { item["ap"] = phase }
+                if let support = frame.adaptiveSupportSeconds, support.isFinite { item["as"] = support }
+                if let candidateStart = frame.adaptiveCandidateStartSample { item["acs"] = candidateStart }
+                if let floorDb = frame.shadowDspFloorDb, floorDb.isFinite { item["sfl"] = floorDb }
+                if let evidence = frame.shadowDspEvidence { item["se"] = evidence }
                 return item
             }
         ]
@@ -214,6 +220,12 @@ final class StreamingChunkSplitterTelemetry: @unchecked Sendable, VADTelemetrySi
                 item["ts"] = frame.physicalTrailingSilenceSamples
                 if let probability = frame.sileroRawProbability { item["pr"] = probability }
                 if let probability = frame.sileroSmoothedProbability { item["pm"] = probability }
+                // Adaptive-only diagnostics. JSONSerialization rejects non-finite doubles, so skip them.
+                if let phase = frame.adaptivePhase { item["ap"] = phase }
+                if let support = frame.adaptiveSupportSeconds, support.isFinite { item["as"] = support }
+                if let candidateStart = frame.adaptiveCandidateStartSample { item["acs"] = candidateStart }
+                if let floorDb = frame.shadowDspFloorDb, floorDb.isFinite { item["sfl"] = floorDb }
+                if let evidence = frame.shadowDspEvidence { item["se"] = evidence }
                 return item
             }
             let trimHistory = historicalSnapshot.count - historyCount

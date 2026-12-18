@@ -121,6 +121,372 @@ struct VADGateOutput {
     let primingEndedAtCap: Bool
 }
 
+enum VADAdaptivePhase: String {
+    case normal
+    case idle
+    case candidate
+    case whisper
+}
+
+struct VADWhisperDetectorOutput {
+    let phase: VADAdaptivePhase
+    let selectedEvidence: VADEvidence
+    let supported: Bool
+    let candidateStartSeconds: Double?
+    let lastSupportSeconds: Double?
+    let confirmedOnsetStartSeconds: Double?
+    let stopCandidateAccepted: Bool
+    let whisperPreferenceActive: Bool
+    let supportSeconds: Double
+    let modulationLegs: Int
+}
+
+// Pure, bounded whisper evidence beside the DSP gate. Mirrors VADWhisperDetector in
+// scripts/prediction-sim/lib/vad-gate.mjs. It reads per-frame level, 1.8 kHz ratio,
+// sample time and the latest smoothed Silero evidence. It never reads PCM and keeps
+// only scalar supported frames inside a 320 ms window. The 1.8 kHz ratio is a per-frame
+// floor only; the window must show varying spectral shape (a high-band frame at or
+// above the threshold, a high-band spread of at least spectralSpreadDb, and a level
+// spread of at least levelSpreadDb).
+final class VADWhisperDetector: @unchecked Sendable {
+    static let levelMinDb = -85.0
+    static let levelMaxDb = -40.0
+    static let highBandFloorBelowThresholdDb = 10.0
+    static let spectralSpreadDb = 6.0
+    static let levelSpreadDb = 8.0
+    static let windowSeconds = 0.32
+    static let onsetSupportSeconds = 0.16
+    static let resumeSupportSeconds = 0.10
+    static let minLegSeconds = 0.04
+    static let minLegs = 2
+    static let onsetConfirmSeconds = 0.20
+    static let preferenceExpirySeconds = 5.0
+    static let maximumEntries = 512
+    private static let timeEpsilon = 1e-9
+
+    private struct Entry {
+        let startSeconds: Double
+        let endSeconds: Double
+        let db: Double
+        let hbrDb: Double
+    }
+
+    private struct Candidate {
+        let startSeconds: Double
+        var lastSupportSeconds: Double
+    }
+
+    private let highBandRatioThresholdDb: Double
+    private let modulationSpreadDb: Double
+    private let bridgeSeconds: Double
+    private var unfairLock = os_unfair_lock()
+
+    private var entries: [Entry] = []
+    private var lastEndSeconds: Double?
+    private var lastSupportSeconds: Double?
+    private var latestEvidence: VADEvidence = .silence
+    private var candidate: Candidate?
+    private var normalLocked = false
+    private var whisperActive = false
+    private var preferenceActive = false
+    private var lastWitnessSeconds: Double?
+
+    init(
+        whisperHighBandRatioDb: Double = -8.0,
+        whisperModulationSpreadDb: Double = 2.5,
+        whisperContextSeconds: Double = SharedConfig.Defaults.streamVadWhisperContextMsDefault / 1_000.0
+    ) {
+        highBandRatioThresholdDb = whisperHighBandRatioDb
+        modulationSpreadDb = whisperModulationSpreadDb
+        bridgeSeconds = whisperContextSeconds
+    }
+
+    func reset() {
+        os_unfair_lock_lock(&unfairLock)
+        defer { os_unfair_lock_unlock(&unfairLock) }
+        resetLocked()
+    }
+
+    func process(
+        sourceOffsetSeconds: Double,
+        durationSeconds: Double,
+        frameDb: Double,
+        highBandRatioDb: Double,
+        sileroEvidence: VADEvidence? = nil,
+        endpointActive: Bool = false
+    ) -> VADWhisperDetectorOutput {
+        os_unfair_lock_lock(&unfairLock)
+        defer { os_unfair_lock_unlock(&unfairLock) }
+
+        guard sourceOffsetSeconds.isFinite, durationSeconds.isFinite, durationSeconds > 0 else {
+            resetLocked()
+            return outputLocked(selected: .silence, supported: false, confirmedOnset: nil)
+        }
+
+        let start = sourceOffsetSeconds
+        let end = start + durationSeconds
+        if let previousEnd = lastEndSeconds, abs(start - previousEnd) > Self.timeEpsilon {
+            resetLocked()
+        }
+        lastEndSeconds = end
+        if let sileroEvidence {
+            latestEvidence = sileroEvidence
+        }
+
+        let highBandFloorDb = highBandRatioThresholdDb - Self.highBandFloorBelowThresholdDb
+        let supported = frameDb.isFinite && highBandRatioDb.isFinite &&
+            frameDb >= Self.levelMinDb && frameDb <= Self.levelMaxDb &&
+            highBandRatioDb >= highBandFloorDb
+        if supported {
+            entries.append(Entry(startSeconds: start, endSeconds: end, db: frameDb, hbrDb: highBandRatioDb))
+            lastSupportSeconds = end
+        }
+        pruneLocked(now: end)
+
+        // Strong Silero locks normal speech. The lock releases only when the endpoint
+        // is idle and Silero is no longer strong, which covers failed normal onsets.
+        if latestEvidence == .strong {
+            normalLocked = true
+            preferenceActive = false
+        } else if !endpointActive {
+            normalLocked = false
+        }
+        if normalLocked {
+            enterNormalLocked()
+            return outputLocked(selected: latestEvidence, supported: supported, confirmedOnset: nil)
+        }
+
+        if !whisperActive, preferenceActive, let lastWitness = lastWitnessSeconds,
+           end - lastWitness > Self.preferenceExpirySeconds {
+            preferenceActive = false
+        }
+
+        let required = preferenceActive ? Self.resumeSupportSeconds : Self.onsetSupportSeconds
+        // A witness is a supported frame inside a qualifying window whose newest
+        // modulation leg completed within the bridge. Stale legs earn no credit.
+        var witness = isWitnessLocked(supported: supported, end: end, required: required)
+        var selected: VADEvidence = .silence
+        var confirmedOnset: Double?
+
+        if whisperActive {
+            if witness {
+                lastWitnessSeconds = end
+            }
+            if let lastWitness = lastWitnessSeconds, end - lastWitness <= bridgeSeconds + Self.timeEpsilon {
+                selected = .continuing
+            } else {
+                whisperActive = false
+            }
+        } else {
+            if let current = candidate {
+                let gapEnd = witness ? start : end
+                if gapEnd - current.lastSupportSeconds > bridgeSeconds + Self.timeEpsilon {
+                    // Failed onset: drop stale history, keep only this frame, grant no credit.
+                    candidate = nil
+                    entries = supported ? [Entry(startSeconds: start, endSeconds: end, db: frameDb, hbrDb: highBandRatioDb)] : []
+                    witness = false
+                }
+            }
+            if witness {
+                if var current = candidate {
+                    current.lastSupportSeconds = end
+                    candidate = current
+                } else if let contiguousStart = contiguousStartLocked() {
+                    candidate = Candidate(startSeconds: contiguousStart, lastSupportSeconds: end)
+                }
+                lastWitnessSeconds = end
+            }
+            if let current = candidate, witness,
+               current.lastSupportSeconds - current.startSeconds >= Self.onsetConfirmSeconds - Self.timeEpsilon {
+                confirmedOnset = current.startSeconds
+                whisperActive = true
+                preferenceActive = true
+                candidate = nil
+                selected = .strong
+            } else if candidate != nil {
+                selected = .silence
+            }
+        }
+        return outputLocked(selected: selected, supported: supported, confirmedOnset: confirmedOnset)
+    }
+
+    private func resetLocked() {
+        entries.removeAll(keepingCapacity: true)
+        lastEndSeconds = nil
+        lastSupportSeconds = nil
+        latestEvidence = .silence
+        candidate = nil
+        normalLocked = false
+        whisperActive = false
+        preferenceActive = false
+        lastWitnessSeconds = nil
+    }
+
+    private func enterNormalLocked() {
+        candidate = nil
+        whisperActive = false
+        entries.removeAll(keepingCapacity: true)
+    }
+
+    private func pruneLocked(now: Double) {
+        let cutoff = now - Self.windowSeconds
+        let expired = entries.prefix(while: { $0.endSeconds <= cutoff }).count
+        if expired > 0 {
+            entries.removeFirst(expired)
+        }
+        if entries.count > Self.maximumEntries {
+            entries.removeFirst(entries.count - Self.maximumEntries)
+        }
+    }
+
+    private func statsLocked() -> (support: Double, legs: Int, lastLegSeconds: Double?, shapeVaried: Bool) {
+        var support = 0.0
+        for entry in entries {
+            support += entry.endSeconds - entry.startSeconds
+        }
+        let legs = Self.modulationLegs(entries, spreadDb: modulationSpreadDb)
+        return (support, legs.count, legs.lastSeconds, shapeVariedLocked())
+    }
+
+    // Variable spectral shape over the window: some supported frame reaches the whisper
+    // high-band threshold, the window's high-band ratio spans at least spectralSpreadDb,
+    // and its level spans at least levelSpreadDb. Noise windows stay under the level spread.
+    private func shapeVariedLocked() -> Bool {
+        var maxHbr = -Double.infinity
+        var minHbr = Double.infinity
+        var maxDb = -Double.infinity
+        var minDb = Double.infinity
+        for entry in entries {
+            maxHbr = max(maxHbr, entry.hbrDb)
+            minHbr = min(minHbr, entry.hbrDb)
+            maxDb = max(maxDb, entry.db)
+            minDb = min(minDb, entry.db)
+        }
+        return maxHbr >= highBandRatioThresholdDb - Self.timeEpsilon &&
+            maxHbr - minHbr >= Self.spectralSpreadDb - Self.timeEpsilon &&
+            maxDb - minDb >= Self.levelSpreadDb - Self.timeEpsilon
+    }
+
+    private func isWitnessLocked(supported: Bool, end: Double, required: Double) -> Bool {
+        guard supported else { return false }
+        let stats = statsLocked()
+        guard stats.support >= required - Self.timeEpsilon,
+              stats.legs >= Self.minLegs,
+              stats.shapeVaried,
+              let lastLeg = stats.lastLegSeconds else { return false }
+        return end - lastLeg <= bridgeSeconds + Self.timeEpsilon
+    }
+
+    // Start of the contiguous supported run that ends at the newest entry; gaps
+    // longer than the bridge break it. Onsets never inherit silence-spanning support.
+    private func contiguousStartLocked() -> Double? {
+        guard !entries.isEmpty else { return nil }
+        var index = entries.count - 1
+        var startSeconds = entries[index].startSeconds
+        while index > 0 {
+            let previous = entries[index - 1]
+            if entries[index].startSeconds - previous.endSeconds > bridgeSeconds + Self.timeEpsilon {
+                break
+            }
+            startSeconds = previous.startSeconds
+            index -= 1
+        }
+        return startSeconds
+    }
+
+    // Counts completed legs of at least minLegSeconds whose swing reaches spreadDb.
+    // A single jump or click yields at most one leg, so it cannot qualify.
+    private static func modulationLegs(_ entries: [Entry], spreadDb: Double) -> (count: Int, lastSeconds: Double?) {
+        var legs = 0
+        var lastLegSeconds: Double?
+        var hasPivot = false
+        var pivotDb = 0.0
+        var pivotStart = 0.0
+        var runDb = 0.0
+        var runStart = 0.0
+        var direction = 0
+        for entry in entries {
+            if !hasPivot {
+                hasPivot = true
+                pivotDb = entry.db
+                pivotStart = entry.startSeconds
+                runDb = entry.db
+                runStart = entry.startSeconds
+                continue
+            }
+            if direction == 0 {
+                if entry.db - pivotDb >= spreadDb {
+                    direction = 1
+                } else if pivotDb - entry.db >= spreadDb {
+                    direction = -1
+                }
+                if direction != 0 {
+                    runDb = entry.db
+                    runStart = entry.startSeconds
+                }
+                continue
+            }
+            let step = Double(direction)
+            if step * (entry.db - runDb) > 0 {
+                runDb = entry.db
+                runStart = entry.startSeconds
+                continue
+            }
+            if step * (runDb - entry.db) >= spreadDb {
+                if runStart - pivotStart >= Self.minLegSeconds - Self.timeEpsilon {
+                    legs += 1
+                    lastLegSeconds = entry.startSeconds
+                }
+                pivotDb = runDb
+                pivotStart = runStart
+                direction = -direction
+                runDb = entry.db
+                runStart = entry.startSeconds
+            }
+        }
+        return (legs, lastLegSeconds)
+    }
+
+    private func outputLocked(
+        selected: VADEvidence,
+        supported: Bool,
+        confirmedOnset: Double?
+    ) -> VADWhisperDetectorOutput {
+        let stats = statsLocked()
+        let end = lastEndSeconds ?? 0
+        let phase: VADAdaptivePhase
+        if normalLocked {
+            phase = .normal
+        } else if whisperActive {
+            phase = .whisper
+        } else if candidate != nil {
+            phase = .candidate
+        } else {
+            phase = .idle
+        }
+        var stopCandidateAccepted = false
+        if let current = candidate, !normalLocked {
+            stopCandidateAccepted = end - current.lastSupportSeconds <= bridgeSeconds + Self.timeEpsilon &&
+                stats.support >= Self.resumeSupportSeconds - Self.timeEpsilon &&
+                stats.legs >= Self.minLegs &&
+                stats.shapeVaried &&
+                (stats.lastLegSeconds.map { end - $0 <= bridgeSeconds + Self.timeEpsilon } ?? false)
+        }
+        return VADWhisperDetectorOutput(
+            phase: phase,
+            selectedEvidence: selected,
+            supported: supported,
+            candidateStartSeconds: candidate?.startSeconds,
+            lastSupportSeconds: lastSupportSeconds,
+            confirmedOnsetStartSeconds: confirmedOnset,
+            stopCandidateAccepted: stopCandidateAccepted,
+            whisperPreferenceActive: preferenceActive,
+            supportSeconds: stats.support,
+            modulationLegs: stats.legs
+        )
+    }
+}
+
 final class VADThresholdGate: @unchecked Sendable {
     // Fixed algorithm constants. They are intentionally not user-facing settings.
     static let adaptiveEndPendingWindDispersionDb = 6.0

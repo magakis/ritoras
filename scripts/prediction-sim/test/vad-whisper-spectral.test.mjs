@@ -7,6 +7,7 @@ import {
   highBandRatioDb,
   rmsFromDb,
   VADHighBandRatioAnalyzer,
+  VADWhisperDetector,
   VAD_WHISPER_HIGH_BAND_RATIO_DB_DEFAULT,
 } from '../lib/vad-gate.mjs';
 import { loadVadFixtures } from '../lib/vad-fixtures.mjs';
@@ -571,6 +572,282 @@ describe('VAD telemetry replay and fixtures', () => {
     } finally {
       fs.rmSync(temporaryDirectory, { recursive: true, force: true });
     }
+  });
+
+  describe('adaptive whisper detector', () => {
+    const whisperRatioDb = -3;
+    // Quiet runs carry low-band energy only. Loud runs carry high-band speech, so the
+    // window's spectral shape varies with the modulation.
+    const lowBandRatioDb = -15;
+    const runFrames = 5; // 50 ms runs: each reversal clears the 40 ms leg minimum
+
+    function hold(count, db, extra = {}) {
+      return Array.from({ length: count }, () => ({ db, ...extra }));
+    }
+
+    function quiet(count, extra = {}) {
+      return hold(count, -90, extra);
+    }
+
+    function whisperPattern(runs, { low = -64, high = -54, ...extra } = {}) {
+      const frames = [];
+      for (let run = 0; run < runs; run += 1) {
+        const loud = run % 2 === 1;
+        frames.push(...hold(runFrames, loud ? high : low, { ratio: loud ? whisperRatioDb : lowBandRatioDb, ...extra }));
+      }
+      return frames;
+    }
+
+    // Feeds frames on one sample timeline and returns one output per frame.
+    function feed(detector, timeline, frames) {
+      return frames.map((frame) => {
+        const output = detector.process({
+          sourceOffsetSeconds: timeline.index * frameDuration,
+          durationSeconds: frameDuration,
+          frameDb: frame.db,
+          highBandRatioDb: frame.ratio ?? whisperRatioDb,
+          sileroEvidence: frame.evidence ?? null,
+          endpointActive: frame.endpointActive ?? false,
+        });
+        timeline.index += 1;
+        return output;
+      });
+    }
+
+    it('confirms an immediate whisper onset from sustained modulated high-band speech', () => {
+      const detector = new VADWhisperDetector();
+      const outputs = feed(detector, { index: 0 }, whisperPattern(8));
+      const onsetIndex = outputs.findIndex((output) => output.confirmedOnsetStartSeconds !== null);
+      assert.ok(onsetIndex >= 0, 'expected a whisper onset');
+      assert.ok(onsetIndex <= 19, `onset should confirm within 200 ms, got frame ${onsetIndex}`);
+      assert.equal(outputs[onsetIndex].confirmedOnsetStartSeconds, 0);
+      assert.equal(outputs[onsetIndex].selectedEvidence, 'strong');
+      assert.equal(outputs[onsetIndex].phase, 'whisper');
+      assert.equal(outputs.at(-1).phase, 'whisper');
+      assert.equal(outputs.at(-1).selectedEvidence, 'continuing');
+    });
+
+    it('confirms a delayed whisper onset after silence, anchored at the whisper start', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      feed(detector, timeline, quiet(60));
+      const whisperStart = timeline.index * frameDuration;
+      const outputs = feed(detector, timeline, whisperPattern(8));
+      const onset = outputs.find((output) => output.confirmedOnsetStartSeconds !== null);
+      assert.ok(onset, 'expected a delayed whisper onset');
+      assert.ok(Math.abs(onset.confirmedOnsetStartSeconds - whisperStart) < 1e-9);
+    });
+
+    it('never supports levels below the -85 dBFS floor', () => {
+      const detector = new VADWhisperDetector();
+      const outputs = feed(detector, { index: 0 }, whisperPattern(10, { low: -90, high: -88 }));
+      assert.ok(outputs.every((output) => output.supported === false));
+      assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null));
+      assert.ok(outputs.every((output) => output.phase === 'idle'));
+    });
+
+    it('supports scaled quiet modulation down to the -85 dBFS floor', () => {
+      const frames = whisperPattern(8, { low: -84, high: -75 });
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, frames);
+      assert.ok(outputs.every((output) => output.supported === true));
+      assert.ok(outputs.some((output) => output.confirmedOnsetStartSeconds !== null));
+    });
+
+    it('supports louder peaks up to the -40 dBFS ceiling and no higher', () => {
+      const loud = whisperPattern(10, { low: -50, high: -41 });
+      const loudOutputs = feed(new VADWhisperDetector(), { index: 0 }, loud);
+      assert.ok(loudOutputs.every((output) => output.supported === true));
+      assert.ok(loudOutputs.some((output) => output.confirmedOnsetStartSeconds !== null));
+
+      const tooLoud = whisperPattern(10, { low: -50, high: -39 });
+      const tooLoudOutputs = feed(new VADWhisperDetector(), { index: 0 }, tooLoud);
+      const peakFrames = tooLoudOutputs.filter((_, index) => tooLoud[index].db === -39);
+      assert.ok(peakFrames.length > 0);
+      assert.ok(peakFrames.every((output) => output.supported === false));
+    });
+
+    it('rejects modulation whose high band never reaches the whisper threshold', () => {
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, whisperPattern(10, { ratio: lowBandRatioDb }));
+      assert.ok(outputs.some((output) => output.supported === true), 'low-band frames still count as level support');
+      assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null && output.phase === 'idle'));
+    });
+
+    it('rejects modulation whose spectral shape never varies across the window', () => {
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, whisperPattern(10, { ratio: whisperRatioDb }));
+      assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null && output.phase === 'idle'));
+    });
+
+    it('rejects modulation whose window level spread stays under 8 dB', () => {
+      // 4 dB level swings with a varying high band: only the level spread gate can fail.
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, whisperPattern(10, { low: -60, high: -56 }));
+      assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null && output.phase === 'idle'));
+    });
+
+    it('confirms modulation whose window level spread reaches exactly 8 dB', () => {
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, whisperPattern(10, { low: -60, high: -52 }));
+      assert.ok(outputs.some((output) => output.confirmedOnsetStartSeconds !== null));
+    });
+
+    it('lets strong Silero evidence take over immediately, even mid-whisper', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      feed(detector, timeline, whisperPattern(6));
+      const takeover = whisperPattern(2);
+      takeover[0].evidence = 'strong';
+      const outputs = feed(detector, timeline, takeover);
+      assert.equal(outputs[0].phase, 'normal');
+      assert.equal(outputs[0].selectedEvidence, 'strong');
+      assert.equal(outputs[0].whisperPreferenceActive, false);
+    });
+
+    it('drops a failed onset after the bridge and grants it no later credit', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      // 170 ms of modulated support: a candidate forms but never reaches 200 ms.
+      const outputs = feed(detector, timeline, [...whisperPattern(4).slice(0, 17), ...quiet(40)]);
+      assert.equal(outputs[15].phase, 'candidate');
+      assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null));
+      assert.equal(outputs.at(-1).phase, 'idle');
+      assert.equal(outputs.at(-1).candidateStartSeconds, null);
+    });
+
+    it('bridges short pauses, ends whisper on sustained silence, and keeps preference', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      feed(detector, timeline, whisperPattern(6));
+      const bridged = feed(detector, timeline, quiet(10));
+      assert.equal(bridged.at(-1).selectedEvidence, 'continuing');
+      const ended = feed(detector, timeline, quiet(30));
+      assert.equal(ended.at(-1).phase, 'idle');
+      assert.equal(ended.at(-1).selectedEvidence, 'silence');
+      assert.equal(ended.at(-1).whisperPreferenceActive, true);
+    });
+
+    it('requires new modulation to resume after a pause', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      feed(detector, timeline, whisperPattern(6));
+      feed(detector, timeline, quiet(40));
+      const flat = feed(detector, timeline, hold(40, -60));
+      assert.ok(flat.every((output) => output.confirmedOnsetStartSeconds === null), 'flat resumption earns nothing');
+      const resumeStart = timeline.index * frameDuration;
+      const resumed = feed(detector, timeline, whisperPattern(8));
+      const onset = resumed.find((output) => output.confirmedOnsetStartSeconds !== null);
+      assert.ok(onset, 'expected a resume onset after new modulation');
+      // Contiguous supported frames may pre-roll the onset by up to the 320 ms window.
+      assert.ok(onset.confirmedOnsetStartSeconds <= resumeStart + 1e-9);
+      assert.ok(onset.confirmedOnsetStartSeconds >= resumeStart - 0.32 - 1e-9);
+    });
+
+    it('expires whisper preference after five seconds without a witness', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      feed(detector, timeline, whisperPattern(8));
+      const outputs = feed(detector, timeline, quiet(600));
+      assert.equal(outputs.at(-1).whisperPreferenceActive, false);
+    });
+
+    it('locks normal speech on strong Silero and releases only after endpoint idle', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      const strong = feed(detector, timeline, hold(5, -60, { evidence: 'strong' }));
+      assert.ok(strong.every((output) => output.phase === 'normal'));
+      const held = feed(detector, timeline, whisperPattern(8, { evidence: 'silence', endpointActive: true }));
+      assert.ok(held.every((output) => output.phase === 'normal'), 'whisper is never promoted during normal speech');
+      assert.ok(held.every((output) => output.confirmedOnsetStartSeconds === null));
+      const released = feed(detector, timeline, quiet(1, { evidence: 'silence', endpointActive: false }));
+      assert.notEqual(released[0].phase, 'normal');
+      assert.equal(released[0].selectedEvidence, 'silence');
+    });
+
+    it('rejects flat high-band noise and sub-spread ripple', () => {
+      const flat = feed(new VADWhisperDetector(), { index: 0 }, hold(200, -60));
+      assert.ok(flat.every((output) => output.confirmedOnsetStartSeconds === null && output.phase === 'idle'));
+      const ripple = Array.from({ length: 200 }, (_, index) => ({
+        db: Math.floor(index / runFrames) % 2 === 0 ? -60.5 : -59.5,
+      }));
+      const rippled = feed(new VADWhisperDetector(), { index: 0 }, ripple);
+      assert.ok(rippled.every((output) => output.confirmedOnsetStartSeconds === null && output.phase === 'idle'));
+    });
+
+    it('rejects single clicks and sparse support', () => {
+      const frames = [];
+      for (let click = 0; click < 10; click += 1) {
+        frames.push({ db: click % 2 === 0 ? -50 : -62 }, ...quiet(49));
+      }
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, frames);
+      assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null && output.phase === 'idle'));
+    });
+
+    it('rejects gusts, including gusts separated by silence', () => {
+      const ramp = (from, to, count) => Array.from({ length: count }, (_, index) => ({
+        db: from + ((to - from) * index) / (count - 1),
+      }));
+      const gust = [...ramp(-70, -56, 50), ...ramp(-56, -70, 50)];
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, [
+        ...gust,
+        ...quiet(100),
+        ...gust,
+        ...quiet(100),
+      ]);
+      assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null));
+    });
+
+    it('rejects modulation whose 1.8 kHz ratio is below the whisper threshold', () => {
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, whisperPattern(10, { ratio: -20 }));
+      assert.ok(outputs.every((output) => output.supported === false && output.confirmedOnsetStartSeconds === null));
+    });
+
+    it('gives no repeated credit from a stale modulation peak', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      feed(detector, timeline, whisperPattern(6));
+      const outputs = feed(detector, timeline, hold(150, -60));
+      // The last witness is at 0.45 s; the 150 ms bridge closes by about 0.60 s.
+      // Frames after 1.0 s must not be credited by the stale peak.
+      const tail = outputs.slice(100);
+      assert.ok(tail.every((output) => output.phase !== 'whisper'));
+      assert.ok(tail.every((output) => output.confirmedOnsetStartSeconds === null));
+      assert.equal(outputs.at(-1).phase, 'idle');
+    });
+
+    it('reset and analysis discontinuity clear whisper state', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      const active = feed(detector, timeline, whisperPattern(8));
+      assert.equal(active.at(-1).phase, 'whisper');
+      detector.reset();
+      const afterReset = feed(detector, timeline, hold(1, -60));
+      assert.equal(afterReset[0].phase, 'idle');
+      assert.equal(afterReset[0].whisperPreferenceActive, false);
+
+      const jumped = new VADWhisperDetector();
+      const jumpTimeline = { index: 0 };
+      feed(jumped, jumpTimeline, whisperPattern(8));
+      jumpTimeline.index += 50;
+      const afterJump = feed(jumped, jumpTimeline, hold(1, -60));
+      assert.equal(afterJump[0].whisperPreferenceActive, false);
+      assert.equal(afterJump[0].phase, 'idle');
+    });
+
+    it('treats nonfinite data as unsupported and resets on invalid timing', () => {
+      const detector = new VADWhisperDetector();
+      const nanLevel = detector.process({
+        sourceOffsetSeconds: 0,
+        durationSeconds: frameDuration,
+        frameDb: Number.NaN,
+        highBandRatioDb: whisperRatioDb,
+      });
+      assert.equal(nanLevel.supported, false);
+      const invalidTiming = detector.process({
+        sourceOffsetSeconds: Number.NaN,
+        durationSeconds: frameDuration,
+        frameDb: -60,
+        highBandRatioDb: whisperRatioDb,
+      });
+      assert.equal(invalidTiming.supported, false);
+      assert.equal(invalidTiming.phase, 'idle');
+    });
   });
 
 });

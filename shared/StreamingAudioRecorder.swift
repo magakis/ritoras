@@ -120,6 +120,12 @@ struct VADTelemetryFrame: @unchecked Sendable {
     let physicalTrailingSilenceSamples: Int
     let sileroRawProbability: Double?
     let sileroSmoothedProbability: Double?
+    // Adaptive-only diagnostics; nil for DSP and Silero frames.
+    let adaptivePhase: String?
+    let adaptiveSupportSeconds: Double?
+    let adaptiveCandidateStartSample: Int?
+    let shadowDspFloorDb: Double?
+    let shadowDspEvidence: String?
 }
 
 enum VADTelemetryEventKind: String, Sendable {
@@ -257,10 +263,21 @@ struct ChunkSplitterFrameState: Sendable {
 /// All mutable state is protected — callers call `process()`/`flush()` directly.
 private final class VADContext: @unchecked Sendable {
     private static let maximumStrongGustFrameDurationSeconds = 0.02
+    // Adaptive evaluates the whisper detector on ~20 ms acoustic subframes inside each callback.
+    private static let adaptiveSubframeSamples = 320
 
     private struct EstablishmentLevelSample {
         let frameDb: Double
         var samples: Int
+    }
+
+    // One 20 ms acoustic subframe of the analysis frame, measured for the whisper detector.
+    // Linear RMS values are kept so the frame's combined high-band power stays exact.
+    private struct AdaptiveSubframe {
+        let startSamples: Int
+        let sampleCount: Int
+        let rms: Float
+        let highBandRms: Float
     }
 
     // MARK: Configuration (constants)
@@ -348,6 +365,14 @@ private final class VADContext: @unchecked Sendable {
     private var primingComplete = false
     private var sileroClassifier: SileroVADClassifier?
     private var didSileroFallback = false
+    // Adaptive only: whisper detector and its latest frame results (nil unless requestedVADSource == .adaptive).
+    private let whisperDetector: VADWhisperDetector?
+    private var adaptiveSelectedEvidence: VADEvidence?
+    private var adaptiveLatestDetectorOutput: VADWhisperDetectorOutput?
+    private var adaptiveCandidateStartSample: Int?
+    // Source spans of undecided adaptive evidence, from first support through the onset decision.
+    private var adaptiveProtectedSourceSpans: [SourceSampleSpan] = []
+    private var adaptiveShadowOutput: VADGateOutput?
     private let sileroEvidenceProcessor: SileroEvidenceProcessor
     private var idleGapRunSamples = 0
     private var idleGapStartSessionSamples: Int?
@@ -386,6 +411,7 @@ private final class VADContext: @unchecked Sendable {
         self.minChunkSamples = minChunkSamples
         self.maxNoiseSamples = maxNoiseSamples
         self.requestedVADSource = vadSource
+        self.whisperDetector = vadSource == .adaptive ? VADWhisperDetector() : nil
         self.trimTrailingSilenceOnStopEnabled = trimTrailingSilenceOnStopEnabled
         self.vadSilenceFilteringEnabled = vadSilenceFilteringEnabled && endpointMachineEnabled
         self.vadSilenceFilteringPreRollSamples = max(0, vadSilenceFilteringPreRollSamples)
@@ -445,6 +471,7 @@ private final class VADContext: @unchecked Sendable {
         previousFrameDbForClassification = nil
         resetUtteranceLevelReference()
         resetIdleGapRun()
+        resetAdaptiveDetector()
         guard let sink else { return }
 
         var config = gate.effectiveParameters
@@ -539,12 +566,18 @@ private final class VADContext: @unchecked Sendable {
 
         let gateSnapshot = gate.snapshot
         let sileroDecision = isSileroEffective ? sileroEvidenceProcessor.latestDecision : nil
+        let frameEvidence: String
+        if isAdaptiveEffective {
+            frameEvidence = (adaptiveSelectedEvidence ?? .silence).rawValue
+        } else if isSileroEffective {
+            frameEvidence = sileroDecision?.evidence.rawValue ?? VADEvidence.silence.rawValue
+        } else {
+            frameEvidence = gateSnapshot.evidence.rawValue
+        }
         return ChunkSplitterFrameState(
             vadSource: effectiveVADSourceName,
             endpointState: endpoint.state.rawValue,
-            evidence: isSileroEffective
-                ? (sileroDecision?.evidence.rawValue ?? VADEvidence.silence.rawValue)
-                : gateSnapshot.evidence.rawValue,
+            evidence: frameEvidence,
             frameDb: lastFrameDb,
             sileroRawProbability: sileroDecision?.rawProbability,
             sileroSmoothedProbability: sileroDecision?.smoothedProbability,
@@ -575,13 +608,32 @@ private final class VADContext: @unchecked Sendable {
         return summary
     }
 
+    // Silero and Adaptive both run the Silero classifier; Adaptive adds the whisper detector.
+    private var usesClassifierSource: Bool {
+        requestedVADSource == .silero || requestedVADSource == .adaptive
+    }
+
+    private var isClassifierEffective: Bool {
+        usesClassifierSource && !didSileroFallback && sileroClassifier != nil
+    }
+
     private var isSileroEffective: Bool {
-        requestedVADSource == .silero && !didSileroFallback && sileroClassifier != nil
+        requestedVADSource == .silero && isClassifierEffective
+    }
+
+    private var isAdaptiveEffective: Bool {
+        requestedVADSource == .adaptive && isClassifierEffective
     }
 
     private var effectiveVADSourceName: String {
-        guard requestedVADSource == .silero else { return VADSource.dsp.rawValue }
-        return didSileroFallback ? "silero_fallback_dsp" : VADSource.silero.rawValue
+        switch requestedVADSource {
+        case .dsp:
+            return VADSource.dsp.rawValue
+        case .silero:
+            return didSileroFallback ? "silero_fallback_dsp" : VADSource.silero.rawValue
+        case .adaptive:
+            return didSileroFallback ? "adaptive_fallback_dsp" : VADSource.adaptive.rawValue
+        }
     }
 
     private var sileroTelemetryConfiguration: [String: Any] {
@@ -601,7 +653,8 @@ private final class VADContext: @unchecked Sendable {
         sileroClassifier = nil
         didSileroFallback = false
         sileroEvidenceProcessor.reset()
-        guard requestedVADSource == .silero else { return }
+        resetAdaptiveDetector()
+        guard usesClassifierSource else { return }
 
         let classifier = SileroVADClassifier()
         do {
@@ -618,6 +671,17 @@ private final class VADContext: @unchecked Sendable {
         sileroClassifier?.unload()
         sileroClassifier = nil
         sileroEvidenceProcessor.reset()
+        resetAdaptiveDetector()
+    }
+
+    // Clears the whisper detector and every Adaptive frame result, so nothing leaks across sessions or fallback.
+    private func resetAdaptiveDetector() {
+        whisperDetector?.reset()
+        adaptiveSelectedEvidence = nil
+        adaptiveLatestDetectorOutput = nil
+        adaptiveCandidateStartSample = nil
+        adaptiveProtectedSourceSpans.removeAll()
+        adaptiveShadowOutput = nil
     }
 
     private func fallBackToDSP(error: Error) {
@@ -625,18 +689,21 @@ private final class VADContext: @unchecked Sendable {
         sileroClassifier = nil
         didSileroFallback = true
         sileroEvidenceProcessor.reset()
-        FileLogger.shared.error(.audio, "Silero VAD failed — falling back to DSP",
+        resetAdaptiveDetector()
+        let classifierName = requestedVADSource == .adaptive ? "Adaptive" : "Silero"
+        FileLogger.shared.error(.audio, "\(classifierName) VAD failed — falling back to DSP",
                                 payload: ["error": error.localizedDescription])
         telemetrySink?.event(VADTelemetryEvent(
             kind: .vadSourceFallback,
-            reason: "silero_model_error",
+            reason: requestedVADSource == .adaptive ? "adaptive_model_error" : "silero_model_error",
             config: sileroTelemetryConfiguration
         ))
     }
 
     private func resetSileroState() {
         sileroEvidenceProcessor.reset()
-        guard isSileroEffective, let sileroClassifier else { return }
+        resetAdaptiveDetector()
+        guard isClassifierEffective, let sileroClassifier else { return }
         do {
             try sileroClassifier.reset()
         } catch {
@@ -671,6 +738,8 @@ private final class VADContext: @unchecked Sendable {
         usesSileroEvidence: Bool
     ) {
         guard let sink = telemetrySink else { return }
+        // The shadow output is set only on Adaptive frames, so it marks which frames carry detector fields.
+        let adaptiveFrame = adaptiveShadowOutput != nil
         let record = VADTelemetryFrame(
             seq: telemetrySequence,
             sourceStartSample: sourceStartSample,
@@ -704,7 +773,12 @@ private final class VADContext: @unchecked Sendable {
                 ?? endpoint.accumulatedAmbiguousCreditSamples,
             physicalTrailingSilenceSamples: physicalTrailingSilenceSamples,
             sileroRawProbability: sileroDecision?.rawProbability,
-            sileroSmoothedProbability: sileroDecision?.smoothedProbability
+            sileroSmoothedProbability: sileroDecision?.smoothedProbability,
+            adaptivePhase: adaptiveFrame ? adaptiveLatestDetectorOutput?.phase.rawValue : nil,
+            adaptiveSupportSeconds: adaptiveFrame ? adaptiveLatestDetectorOutput?.supportSeconds : nil,
+            adaptiveCandidateStartSample: adaptiveFrame ? adaptiveCandidateStartSample : nil,
+            shadowDspFloorDb: adaptiveShadowOutput?.floorDb,
+            shadowDspEvidence: adaptiveShadowOutput?.evidence.rawValue
         )
         telemetrySequence &+= 1
         sink.frame(record)
@@ -873,6 +947,87 @@ private final class VADContext: @unchecked Sendable {
         )
     }
 
+    // Splits the analysis frame into contiguous 20 ms subframes and measures each one. The high-pass
+    // filter is stateful and runs once per sample, so the combined high-band RMS matches a whole-frame
+    // measurement. Subframe values feed only the whisper detector.
+    private func measureAdaptiveSubframes(_ frame: [Float]) -> (subframes: [AdaptiveSubframe], highBandRms: Float) {
+        var subframes: [AdaptiveSubframe] = []
+        subframes.reserveCapacity((frame.count + Self.adaptiveSubframeSamples - 1) / Self.adaptiveSubframeSamples)
+        var highBandPowerSum: Float = 0
+        var start = 0
+        while start < frame.count {
+            let count = min(Self.adaptiveSubframeSamples, frame.count - start)
+            let slice = Array(frame[start..<(start + count)])
+            let rms = AudioMath.dcCorrectedRMS(slice)
+            let highBandRms = whisperAnalysisHpf.rms(slice)
+            subframes.append(AdaptiveSubframe(
+                startSamples: start,
+                sampleCount: count,
+                rms: rms,
+                highBandRms: highBandRms
+            ))
+            highBandPowerSum += highBandRms * highBandRms * Float(count)
+            start += count
+        }
+        let frameHighBandRms = frame.isEmpty ? 0 : sqrt(highBandPowerSum / Float(frame.count))
+        return (subframes, frameHighBandRms)
+    }
+
+    // Runs the whisper detector once per subframe on the latest smoothed Silero evidence. It returns the
+    // strongest subframe evidence so the endpoint still receives one value per callback.
+    private func runAdaptiveDetector(
+        subframes: [AdaptiveSubframe],
+        frameStartSamples: Int,
+        sileroEvidence: VADEvidence?,
+        endpointActive: Bool,
+        endpointOnsetPending: Bool
+    ) -> VADEvidence {
+        guard let whisperDetector else { return .silence }
+        var selected = VADEvidence.silence
+        for subframe in subframes {
+            let subframeStartSamples = frameStartSamples + subframe.startSamples
+            let frameDb = Double(AudioMath.dbFromRms(subframe.rms))
+            let highBandRatioDb = subframe.rms > 1e-10
+                ? Double(AudioMath.dbFromRms(subframe.highBandRms / subframe.rms))
+                : -100.0
+            let output = whisperDetector.process(
+                sourceOffsetSeconds: Double(subframeStartSamples) / 16_000.0,
+                durationSeconds: Double(subframe.sampleCount) / 16_000.0,
+                frameDb: frameDb,
+                highBandRatioDb: highBandRatioDb,
+                sileroEvidence: sileroEvidence,
+                endpointActive: endpointActive
+            )
+            adaptiveLatestDetectorOutput = output
+            // Candidate and onset times are session-timeline seconds; store them as session samples.
+            // The candidate start is state, so the latest subframe decides it.
+            adaptiveCandidateStartSample = output.candidateStartSeconds.map { Int(($0 * 16_000.0).rounded()) }
+            // A confirmed whisper frame counts as strong only while the endpoint is still in onset.
+            var evidence = output.selectedEvidence
+            if evidence == .continuing, output.phase == .whisper, endpointOnsetPending {
+                evidence = .strong
+            }
+            if Self.adaptiveEvidenceRank(evidence) > Self.adaptiveEvidenceRank(selected) {
+                selected = evidence
+            }
+        }
+        if adaptiveLatestDetectorOutput?.phase == .idle {
+            // A rejected or finished candidate releases its protected window without marking speech.
+            adaptiveProtectedSourceSpans.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
+        }
+        adaptiveSelectedEvidence = selected
+        return selected
+    }
+
+    private static func adaptiveEvidenceRank(_ evidence: VADEvidence) -> Int {
+        switch evidence {
+        case .strong: return 3
+        case .continuing: return 2
+        case .ambiguous: return 1
+        case .silence: return 0
+        }
+    }
+
     private func resetUtteranceLevelReference() {
         utteranceLevelReferenceDb = nil
         utteranceLevelMaximumDb = nil
@@ -995,20 +1150,17 @@ private final class VADContext: @unchecked Sendable {
         let adjacentStepDb = previousFrameDbForClassification.map { abs(frameDb - $0) }
         previousFrameDbForClassification = frameDb
         let previousGateEvidence = gate.snapshot.evidence
-        let highBandRms = whisperAnalysisHpf.rms(analysisFrame)
-        let highBandRatioDb = analysisRms > 1e-10
-            ? Double(AudioMath.dbFromRms(highBandRms / analysisRms))
-            : -100.0
         lastFrameDb = frameDb
         pendingEmissionSummary = nil
         let frameDuration = Double(frameLength) / 16_000.0
         let previousEndpointState = endpoint.state
         let withinUtteranceContext = previousEndpointState == .speechActive
             || previousEndpointState == .endPending
+        // Model evidence runs first. A classifier fault switches to DSP before this frame's
+        // DSP measurements, so the failing frame is processed exactly once.
         var sileroDecision: SileroEvidenceDecision?
         var usesSileroEvidence = false
-        let output: VADGateOutput
-        if isSileroEffective, let sileroClassifier {
+        if isClassifierEffective, let sileroClassifier {
             do {
                 try sileroClassifier.append(samples: frame)
                 for probability in sileroClassifier.takeNewProbabilities() {
@@ -1016,35 +1168,75 @@ private final class VADContext: @unchecked Sendable {
                 }
                 sileroDecision = sileroEvidenceProcessor.latestDecision
                 usesSileroEvidence = true
-                output = sileroGateOutput(evidence: sileroDecision?.evidence ?? .silence)
             } catch {
                 fallBackToDSP(error: error)
-                output = gate.process(
-                    frameDb: frameDb,
-                    frameDuration: frameDuration,
-                    highBandRatioDb: highBandRatioDb,
-                    withinUtteranceContext: withinUtteranceContext
-                )
             }
+        }
+        let usesAdaptiveEvidence = usesSileroEvidence && requestedVADSource == .adaptive
+
+        // Adaptive measures 20 ms subframes; the stateful high-pass runs once per sample.
+        let adaptiveSubframes: [AdaptiveSubframe]
+        let highBandRms: Float
+        if usesAdaptiveEvidence {
+            let measured = measureAdaptiveSubframes(analysisFrame)
+            adaptiveSubframes = measured.subframes
+            highBandRms = measured.highBandRms
         } else {
-            output = gate.process(
+            adaptiveSubframes = []
+            highBandRms = whisperAnalysisHpf.rms(analysisFrame)
+        }
+        let highBandRatioDb = analysisRms > 1e-10
+            ? Double(AudioMath.dbFromRms(highBandRms / analysisRms))
+            : -100.0
+
+        // The DSP gate runs as a shadow for Adaptive: its votes are never used for evidence.
+        let gateOutput: VADGateOutput?
+        let output: VADGateOutput
+        if usesAdaptiveEvidence {
+            let shadow = gate.process(
                 frameDb: frameDb,
                 frameDuration: frameDuration,
                 highBandRatioDb: highBandRatioDb,
                 withinUtteranceContext: withinUtteranceContext
             )
+            gateOutput = shadow
+            adaptiveShadowOutput = shadow
+            let selected = runAdaptiveDetector(
+                subframes: adaptiveSubframes,
+                frameStartSamples: frameStartSamples,
+                sileroEvidence: sileroDecision?.evidence,
+                endpointActive: previousEndpointState != .idle,
+                endpointOnsetPending: previousEndpointState == .onsetPending
+            )
+            output = sileroGateOutput(evidence: selected)
+        } else if usesSileroEvidence {
+            gateOutput = nil
+            adaptiveShadowOutput = nil
+            output = sileroGateOutput(evidence: sileroDecision?.evidence ?? .silence)
+        } else {
+            let dspOutput = gate.process(
+                frameDb: frameDb,
+                frameDuration: frameDuration,
+                highBandRatioDb: highBandRatioDb,
+                withinUtteranceContext: withinUtteranceContext
+            )
+            gateOutput = dspOutput
+            adaptiveShadowOutput = nil
+            output = dspOutput
         }
-        if !usesSileroEvidence {
-            if output.didCompletePriming {
+        // The gate owns floor tracking and boundary bookkeeping in DSP and Adaptive.
+        // Silero bypasses it.
+        if let gateOutput {
+            if gateOutput.didCompletePriming {
                 telemetrySink?.event(VADTelemetryEvent(
                     kind: .primingComplete,
-                    reason: output.primingEndedAtCap ? "duration_cap" : "quiet_floor_seed",
-                    totalMs: output.primingDurationSeconds * 1_000.0
+                    reason: gateOutput.primingEndedAtCap ? "duration_cap" : "quiet_floor_seed",
+                    totalMs: gateOutput.primingDurationSeconds * 1_000.0
                 ))
             }
-            primingComplete = primingComplete || output.didCompletePriming
+            primingComplete = primingComplete || gateOutput.didCompletePriming
 
-            let reanchorEvent = output.didReanchor
+            let reanchorEvent = gateOutput.didReanchor
             _ = gate.takePendingReanchorEvent()
             if reanchorEvent {
                 telemetrySink?.event(VADTelemetryEvent(kind: .reanchor, reason: "floor_moved"))
@@ -1060,12 +1252,15 @@ private final class VADContext: @unchecked Sendable {
             appendRetainedGapFrame(
                 frame,
                 startSamples: frameStartSamples,
-                evidence: usesSileroEvidence
+                evidence: gateOutput == nil
                     ? output.evidence
                     : (output.isSpeech || output.speechShaped ? .continuing : output.evidence),
                 frameDb: frameDb,
                 floorDb: output.floorDb
             )
+            if usesAdaptiveEvidence {
+                protectAdaptiveDecisionWindow(throughSample: frameStartSamples + frameLength)
+            }
         } else {
             if accumulatorSampleCount == 0 {
                 chunkStartSessionSamples = frameStartSamples
@@ -1088,14 +1283,14 @@ private final class VADContext: @unchecked Sendable {
         var endpointEvidence = StreamingEndpointEvidence(rawValue: output.evidence.rawValue) ?? .silence
         // Preserve gate-classified duration separately from endpoint remaps.
         let classifiedEvidence = endpointEvidence
-        var qualificationState: String? = usesSileroEvidence
+        var qualificationState: String? = gateOutput == nil
             ? nil
             : (utteranceRelativeResetEnabled ? "establishing" : "disabled")
         var decisionSilenceSamples = endpoint.accumulatedSilenceSamples
         var decisionAmbiguousCreditSamples = 0.0
         if endpointMachineEnabled {
             let previousState = previousEndpointState
-            if !usesSileroEvidence {
+            if gateOutput != nil {
                 let flatTerminatorStateEligible = previousState == .speechActive
                     || (loudFlatTerminatorActive && previousState == .endPending)
                 let isLoudFlatFrame = loudFlatTerminateEnabled
@@ -1209,7 +1404,7 @@ private final class VADContext: @unchecked Sendable {
             if previousState != endpoint.state {
                 FileLogger.shared.debug(.audio, "Chunk splitter: \(previousState.rawValue) → \(endpoint.state.rawValue)")
             }
-            if !usesSileroEvidence {
+            if gateOutput != nil {
                 gate.updateFloorTracking(
                     frameDb: frameDb,
                     duration: frameDuration,
@@ -1226,7 +1421,7 @@ private final class VADContext: @unchecked Sendable {
                 utteranceQuietestStrongDb = min(utteranceQuietestStrongDb ?? frameDb, frameDb)
             }
         } else {
-            if !usesSileroEvidence {
+            if gateOutput != nil {
                 gate.updateFloorTracking(
                     frameDb: frameDb,
                     duration: frameDuration,
@@ -1286,7 +1481,7 @@ private final class VADContext: @unchecked Sendable {
                     kind: .startUtterance,
                     samples: accumulatorSampleCount
                 ))
-            } else if !usesSileroEvidence,
+            } else if gateOutput != nil,
                       previousEndpointState == .idle,
                       endpoint.state == .idle {
                 trackIdleGapFrame(
@@ -1299,7 +1494,7 @@ private final class VADContext: @unchecked Sendable {
         }
 
         if case .finalizeUtterance(let kind) = decision {
-            if !usesSileroEvidence {
+            if gateOutput != nil {
                 gate.noteUtteranceEnded(
                     quietestStrongDb: utteranceQuietestStrongDb,
                     trailingSilenceDb: contiguousTrailingSilenceMinimumDb
@@ -1360,7 +1555,10 @@ private final class VADContext: @unchecked Sendable {
                     clearRetainedGap()
                 }
             } else if !retainedGapHasSpeechEvidence {
-                shedRetainedGap()
+                // Undecided adaptive evidence keeps the gap until its onset decision resolves.
+                if adaptiveProtectedSourceSpans.isEmpty {
+                    shedRetainedGap()
+                }
             } else {
                 moveRetainedGapToAccumulator()
             }
@@ -1391,7 +1589,7 @@ private final class VADContext: @unchecked Sendable {
         diagnosticElapsed += frameDuration
         if diagnosticElapsed >= 1.0 {
             diagnosticElapsed = 0
-            if !usesSileroEvidence {
+            if gateOutput != nil {
                 let snapshot = gate.snapshot
                 FileLogger.shared.debug(.audio, "Chunk splitter summary", payload: [
                     "state": endpoint.state.rawValue,
@@ -1565,7 +1763,10 @@ private final class VADContext: @unchecked Sendable {
             // The retained post-roll tail has only aggregate peak evidence, so keep it whole.
             evidenceSpans = gapSourceSpans
         }
-        let keptSourceSpans = normalizedSourceSpans(preRollSpans + evidenceSpans)
+        // Protected spans are undecided, not speech, so they keep PCM without marking evidence.
+        let keptSourceSpans = normalizedSourceSpans(
+            preRollSpans + evidenceSpans + adaptiveProtectedSourceSpans
+        )
         for span in gapSourceSpans {
             for filteredSpan in uncoveredSourceSpans(
                 from: span.startSample,
@@ -1630,8 +1831,58 @@ private final class VADContext: @unchecked Sendable {
         return normalizedSourceSpans(intersections)
     }
 
+    // Undecided adaptive evidence keeps its source span from first candidate support through the onset
+    // decision, so gap shedding and filtering cannot discard it. Leaving the candidate phase decides it:
+    // a confirmed onset (whisper or normal) makes the span speech evidence, and a rejection (idle) has
+    // already dropped it in runAdaptiveDetector.
+    private func protectAdaptiveDecisionWindow(throughSample endSample: Int) {
+        guard let phase = adaptiveLatestDetectorOutput?.phase else { return }
+        if phase == .candidate {
+            guard let windowStart = adaptiveCandidateStartSample else { return }
+            let startSample = max(windowStart, retainedGapStartSessionSamples ?? windowStart)
+            guard endSample > startSample else { return }
+            appendSourceSpan(
+                SourceSampleSpan(startSample: startSample, endSample: endSample),
+                to: &adaptiveProtectedSourceSpans
+            )
+        } else if !adaptiveProtectedSourceSpans.isEmpty, phase != .idle {
+            promoteProtectedAdaptiveSpansToEvidence()
+        }
+    }
+
+    // Confirmed adaptive candidate audio is speech evidence when filtering keeps evidence spans. Without
+    // filtering, the protected spans only held the gap; the confirming frames still count as evidence.
+    private func promoteProtectedAdaptiveSpansToEvidence() {
+        if vadSilenceFilteringEnabled {
+            retainedGapSpeechEvidenceSourceSpans = normalizedSourceSpans(
+                retainedGapSpeechEvidenceSourceSpans + adaptiveProtectedSourceSpans
+            )
+        }
+        adaptiveProtectedSourceSpans.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
+    }
+
+    // Stop counts an unfinished adaptive candidate only when the detector accepts it under the
+    // shorter resume criterion. Silence-only candidates never count as speech.
+    private var adaptiveStopCandidateAccepted: Bool {
+        adaptiveLatestDetectorOutput?.stopCandidateAccepted ?? false
+    }
+
+    // An accepted adaptive stop candidate trims silence from the detector's last support, not from
+    // the DSP counter. Both clocks are session samples here. The min keeps this from trimming more
+    // than the counter alone would, and the legacy path keeps the counter unchanged.
+    private var stopTrailingSilenceSamples: Int {
+        guard adaptiveStopCandidateAccepted,
+              let lastSupportSeconds = adaptiveLatestDetectorOutput?.lastSupportSeconds,
+              lastSupportSeconds.isFinite else {
+            return contiguousTrailingSilenceSamples
+        }
+        let lastSupportSample = Int((lastSupportSeconds * 16_000.0).rounded())
+        return min(contiguousTrailingSilenceSamples, max(0, sessionElapsedSamples - lastSupportSample))
+    }
+
     private func clearRetainedGap() {
         retainedGapBuffer.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
+        adaptiveProtectedSourceSpans.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
         retainedGapSourceSpans.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
         retainedGapSpeechEvidenceSourceSpans.removeAll(keepingCapacity: !vadSilenceFilteringEnabled)
         retainedGapStartSessionSamples = nil
@@ -2064,7 +2315,7 @@ private final class VADContext: @unchecked Sendable {
                 if retainedGapBuffer.isEmpty {
                     clearRetainedGap()
                 }
-            } else {
+            } else if adaptiveProtectedSourceSpans.isEmpty {
                 shedRetainedGap()
             }
         }
@@ -2104,8 +2355,9 @@ private final class VADContext: @unchecked Sendable {
         loudFlatTerminatorActive = false
         let decisionTimeEndpointState = endpoint.state.rawValue
         let stopTailSnapshot = StopTailSnapshot(
-            hasPendingSpeechEvidence: speechSamples > 0 || retainedGapHasSpeechEvidence,
-            contiguousTrailingSilenceSamples: contiguousTrailingSilenceSamples,
+            hasPendingSpeechEvidence: speechSamples > 0 || retainedGapHasSpeechEvidence
+                || adaptiveStopCandidateAccepted,
+            contiguousTrailingSilenceSamples: stopTrailingSilenceSamples,
             lastEmittedEndSample: sourcePositionWatermark,
             sessionEndSample: sessionElapsedSamples
         )

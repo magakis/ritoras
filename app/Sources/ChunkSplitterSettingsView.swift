@@ -123,8 +123,8 @@ struct ChunkSplitterSettingsView: View {
                 meterRow
             }
         } footer: {
-            if settings.chunkSplitterVADSource == .silero {
-                Text("The meter shows DSP level classification for reference; Silero CoreML decisions use speech probability instead.")
+            if settings.chunkSplitterVADSource != .dsp {
+                Text("The meter shows DSP level classification for reference; Silero-based decisions use speech probability instead.")
             } else {
                 Text("Use the live meter to check microphone levels and tune the chunk splitter's voice sensitivity. Green means an utterance is in progress; brief noise bumps stay red.")
             }
@@ -273,7 +273,7 @@ struct ChunkSplitterSettingsView: View {
         } header: {
             Text("Basics")
         } footer: {
-            if settings.chunkSplitterVADSource == .silero {
+            if settings.chunkSplitterVADSource != .dsp {
                 Text("Silence duration controls how long the endpoint waits before closing an utterance. 700 ms is the default; 450 ms is the minimum.")
             } else {
                 Text("Sensitivity adjusts voice detection for your environment. Silence duration controls how long the chunk splitter waits in silence before closing the utterance. 700 ms is the default; 450 ms is the minimum.")
@@ -403,13 +403,21 @@ struct ChunkSplitterSettingsView: View {
 
     @ViewBuilder
     private var modeHelpText: some View {
-        if settings.chunkSplitterVADSource == .silero {
+        switch settings.chunkSplitterVADSource {
+        case .silero:
             Text(
                 "Silero CoreML analyzes 576-sample windows at 16 kHz. "
                     + "Probability thresholds classify strong speech, continuation, or silence; "
                     + "the DSP level gate is bypassed. Changes take effect next session."
             )
-        } else {
+        case .adaptive:
+            Text(
+                "Adaptive uses the same Silero CoreML thresholds and selects evidence automatically: "
+                    + "strong speech starts normally, and a sustained quiet whisper with high-frequency modulation can start earlier. "
+                    + "If the model cannot load or fails, this session falls back to DSP with the DSP detection settings. "
+                    + "Changes take effect next session."
+            )
+        case .dsp:
             switch settings.chunkSplitterMode {
             case .staticMode:
                 Text("One fixed level bar. Retune it when your environment changes.")

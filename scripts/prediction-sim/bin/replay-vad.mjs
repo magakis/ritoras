@@ -348,6 +348,12 @@ function rawConfigFromTelemetry(config) {
   };
 }
 
+// Absent stays absent; known sources pass through; anything else maps to DSP.
+function normalizeVadSourceValue(value) {
+  if (value === undefined || value === null) return value;
+  return ['silero', 'adaptive'].includes(value) ? value : 'dsp';
+}
+
 export function normalizeConfig(rawConfig = {}) {
   const raw = mergeSessionConfig(rawConfig);
   if (!['static', 'adaptive'].includes(raw.mode)) {
@@ -500,7 +506,9 @@ export function normalizeConfig(rawConfig = {}) {
     ),
   };
   return { config: normalized, endpoint, gateConfig, minSpeechSamples: minimum('minSpeechMs'), minChunkSamples: minimum('minChunkMs'), maxNoiseSamples, recorderConfig: {
-    vadSource: raw.vadSource,
+    // Absent values stay absent so effectiveVADSource telemetry still resolves; unknown
+    // strings fall back to DSP, matching the recorder's own requested-source mapping.
+    vadSource: normalizeVadSourceValue(raw.vadSource),
     trimTrailingSilenceOnStopEnabled: raw.trimTrailingSilenceOnStopEnabled === true,
     vadSilenceFilteringEnabled,
     vadSilenceFilteringPreRollMs,
@@ -1146,6 +1154,22 @@ export function replaySession(session, configInput = session.config, {
   ) || (session.recordedFrames ?? []).some(
     frame => Number.isFinite(frame.pr) || Number.isFinite(frame.pm),
   );
+  const isAdaptiveSource = (source) => typeof source === 'string' && source.startsWith('adaptive');
+  const adaptiveSourceFields = [
+    session.config?.vadSource,
+    session.config?.effectiveVADSource,
+    normalized.config.vadSource,
+    normalized.config.effectiveVADSource,
+  ];
+  if (adaptiveSourceFields.some(isAdaptiveSource)) {
+    // Adaptive sessions carry whisper-detector evidence the DSP-only engine cannot reproduce.
+    // Never replay them silently as DSP, even without probability telemetry.
+    return {
+      status: 'unsupported_skipped',
+      reason: 'Adaptive-sourced sessions cannot be replayed by the DSP-only VAD replay engine.',
+      config: normalized.config,
+    };
+  }
   if (sessionSource === 'silero' || configuredSource === 'silero' || hasSileroProbabilities) {
     return {
       status: 'unsupported_skipped',

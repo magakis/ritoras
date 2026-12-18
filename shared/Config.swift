@@ -3,11 +3,13 @@ import Foundation
 enum VADSource: String, CaseIterable {
     case dsp
     case silero
+    case adaptive
 
     var displayName: String {
         switch self {
         case .dsp: return "DSP"
         case .silero: return "Silero CoreML"
+        case .adaptive: return "Adaptive"
         }
     }
 }

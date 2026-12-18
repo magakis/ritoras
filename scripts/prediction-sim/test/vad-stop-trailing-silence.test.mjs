@@ -15,6 +15,7 @@ function makeHarness({
   endpointSilenceMs = 1_000,
   maxNoiseSamples = 6 * 16_000,
   diskWriteFailureAfterSamples = null,
+  recorderOverrides = {},
   onEvent,
 }) {
   return makeRecorderHarness({
@@ -38,6 +39,7 @@ function makeHarness({
       sileroSmoothingSteps: 1,
       postRollSamples: POST_ROLL_SAMPLES,
       trimTrailingSilenceOnStopEnabled,
+      ...recorderOverrides,
     },
     diskRecovery,
     diskWriteFailureAfterSamples,
@@ -406,5 +408,357 @@ describe('manual stop trailing-silence rule', () => {
     assert.equal(tailEvents.find(event => event.k === 'stop_flush')?.r, 'tail_floor');
     assert.equal(emitEvents(tailEvents).length, 0);
     assert.ok(tailEvents.some(event => event.k === 'discard' && event.r === 'tail_floor'));
+  });
+});
+
+describe('adaptive VAD live, retention, stop and fallback', () => {
+  const WHISPER_FRAMES = 25;
+
+  // 40 ms level and high-band legs: quiet, spectrally varied whisper-like frames.
+  function driveWhisper(harness, count) {
+    for (let index = 0; index < count; index += 1) {
+      const upperHalf = Math.floor(index / 4) % 2 === 1;
+      harness.drive(upperHalf ? -62 : -70, FRAME_MS / 1_000, {
+        highBandRatioDb: upperHalf ? -16 : -8,
+      });
+    }
+  }
+
+  function driveUntilEndpointSilence(harness, events) {
+    let silenceFrames = 0;
+    while (endpointEmissions(events).length === 0 && silenceFrames < 250) {
+      harness.drive(-80, FRAME_MS / 1_000);
+      silenceFrames += 1;
+    }
+    return endpointEmissions(events)[0];
+  }
+
+  function makeAdaptiveHarness(events, overrides = {}) {
+    return makeHarness({
+      profile: 'adaptive',
+      diskRecovery: false,
+      trimTrailingSilenceOnStopEnabled: false,
+      onEvent: event => events.push(event),
+      ...overrides,
+    });
+  }
+
+  it('live: strong Silero speech ends at the endpoint and stays adaptive', () => {
+    const events = [];
+    const harness = makeAdaptiveHarness(events);
+    const endpointEmission = driveSpeechUntilEndpoint(harness, events, 'silero');
+
+    assert.ok(endpointEmission.n > 0);
+    assert.equal(harness.effectiveVADSource, 'adaptive');
+    assert.equal(events.some(event => event.k === 'adaptive_fallback_dsp'), false);
+    assert.ok(stopHarness(harness, events).some(event => event.k === 'session_end'));
+  });
+
+  it('live: whisper-only speech with no Silero probability reaches the endpoint', () => {
+    const events = [];
+    const harness = makeAdaptiveHarness(events);
+    driveWhisper(harness, 60);
+    const endpointEmission = driveUntilEndpointSilence(harness, events);
+
+    assert.ok(endpointEmission, 'whisper speech must end at the endpoint');
+    assert.equal(harness.effectiveVADSource, 'adaptive');
+  });
+
+  it('retention: a pending whisper candidate keeps its lookback under a tight gap cap', () => {
+    const events = [];
+    // 200 ms cap: the gap overflows during the pending candidate, which must not shed it.
+    const harness = makeAdaptiveHarness(events, { maxNoiseSamples: 3_200 });
+    driveWhisper(harness, WHISPER_FRAMES);
+    const endpointEmission = driveUntilEndpointSilence(harness, events);
+
+    assert.ok(endpointEmission, 'whisper speech must end at the endpoint');
+    assert.ok(
+      endpointEmission.n >= WHISPER_FRAMES * 160,
+      `endpoint emitted ${endpointEmission.n} samples; expected the whole whisper run`,
+    );
+  });
+
+  it('stop: an unfinished whisper candidate is kept by the stop flush', () => {
+    const events = [];
+    const harness = makeAdaptiveHarness(events);
+    // 100 ms quiet lead-in plus a 170 ms whisper run clears the 250 ms stop-flush minimum
+    // while the candidate is still unconfirmed (confirmation needs 200 ms of support).
+    for (let index = 0; index < 10; index += 1) harness.drive(-80, FRAME_MS / 1_000);
+    driveWhisper(harness, 17);
+    const stopEmissions = emitEvents(stopHarness(harness, events));
+
+    assert.ok(
+      stopEmissions.some(event => event.n > 0),
+      'an accepted pending candidate must reach the stop flush',
+    );
+
+    const trimEvents = [];
+    const trimHarness = makeAdaptiveHarness(trimEvents, {
+      trimTrailingSilenceOnStopEnabled: true,
+      recorderOverrides: { postRollSamples: 0 },
+    });
+    for (let index = 0; index < 10; index += 1) trimHarness.drive(-80, FRAME_MS / 1_000);
+    driveWhisper(trimHarness, 17);
+    const lastSupportSeconds = trimHarness.adaptiveLatestDetectorOutput?.lastSupportSeconds;
+    assert.ok(Number.isFinite(lastSupportSeconds), 'accepted candidate must expose last support');
+    const lastSupportSample = Math.round(lastSupportSeconds * 16_000);
+    const stopEndSample = trimHarness.sessionElapsedSamples;
+    const trimStopEmissions = emitEvents(stopHarness(trimHarness, trimEvents));
+    const trimEmission = trimStopEmissions.find(event => event.n > 0);
+
+    assert.ok(trimEmission, 'accepted candidate must survive a zero-postroll stop trim');
+    assert.equal(trimHarness.lastStopTailDecision.action, 'trim');
+    assert.equal(trimHarness.lastStopTailDecision.trimmedSamples, stopEndSample - lastSupportSample);
+    assert.equal(trimEmission.sourceEndSample, lastSupportSample);
+  });
+
+  it('stop: a whisper run too short to form a candidate is discarded', () => {
+    const events = [];
+    const harness = makeAdaptiveHarness(events);
+    driveWhisper(harness, 5);
+
+    assert.equal(emitEvents(stopHarness(harness, events)).length, 0);
+  });
+
+  it('fallback: a non-finite probability switches to DSP once and DSP still ends speech', () => {
+    const events = [];
+    const harness = makeAdaptiveHarness(events);
+    harness.drive(-80, FRAME_MS / 1_000, { sileroProbability: Number.NaN });
+    harness.drive(-80, FRAME_MS / 1_000, { sileroProbability: Number.NaN });
+
+    assert.equal(harness.effectiveVADSource, 'adaptive_fallback_dsp');
+    assert.equal(harness.isModelBacked(), false);
+    assert.equal(events.filter(event => event.k === 'adaptive_fallback_dsp').length, 1);
+
+    const endpointEmission = driveSpeechUntilEndpoint(harness, events, 'dsp');
+    assert.ok(endpointEmission.n > 0);
+  });
+
+  // Filtering on with zero pre-roll: only undecided or confirmed adaptive audio may be kept.
+  function makeFilteringAdaptiveHarness(events, overrides = {}) {
+    return makeAdaptiveHarness(events, {
+      recorderOverrides: { vadSilenceFilteringEnabled: true, vadSilenceFilteringPreRollMs: 0 },
+      ...overrides,
+    });
+  }
+
+  function assertSpansDisjoint(spans, label) {
+    for (let index = 1; index < spans.length; index += 1) {
+      assert.ok(
+        spans[index].startSample >= spans[index - 1].endSample,
+        `${label}: spans ${index - 1} and ${index} overlap or are unsorted`,
+      );
+    }
+  }
+
+  function sumSpanSamples(spans) {
+    return spans.reduce((total, span) => total + span.endSample - span.startSample, 0);
+  }
+
+  // 100 ms quiet lead-in, then whisper: the gap passes the 200 ms cap while the candidate
+  // is still pending (170 ms of support, confirmation needs 200 ms).
+  function driveLeadInThenPendingWhisper(harness) {
+    for (let index = 0; index < 10; index += 1) harness.drive(-80, FRAME_MS / 1_000);
+    driveWhisper(harness, 17);
+  }
+
+  it('filter: overflow filters quiet lead-in but keeps the pending candidate', () => {
+    const events = [];
+    const harness = makeFilteringAdaptiveHarness(events, { maxNoiseSamples: 3_200 });
+    driveLeadInThenPendingWhisper(harness);
+
+    assert.equal(harness.adaptivePhase, 'candidate');
+    assert.ok(
+      harness.filteredSourceSpans.length > 0,
+      'quiet lead-in must be filtered under pressure with zero pre-roll',
+    );
+    assert.ok(
+      harness.adaptiveProtectedSourceSpans.every(prot =>
+        harness.retainedGapSourceSpans.some(span =>
+          span.startSample <= prot.startSample && prot.endSample <= span.endSample)),
+      'every protected candidate span must stay in the retained gap',
+    );
+  });
+
+  it('lock: an undecided candidate holds its gap under pressure, never shed or moved unfiltered', () => {
+    const events = [];
+    const harness = makeFilteringAdaptiveHarness(events, { maxNoiseSamples: 3_200 });
+    driveLeadInThenPendingWhisper(harness);
+
+    assert.equal(harness.adaptivePhase, 'candidate');
+    assert.ok(harness.adaptiveProtectedSourceSpans.length > 0, 'candidate audio must be protected');
+    assert.ok(harness.retainedGapSamples > 0, 'a pending candidate must keep its gap');
+    assert.equal(harness.accumulatorSamples, 0, 'a pending candidate must not move unfiltered');
+  });
+
+  it('no duplicate: promoted candidate spans never overlap or double-count samples', () => {
+    const events = [];
+    const harness = makeFilteringAdaptiveHarness(events, { maxNoiseSamples: 3_200 });
+    driveWhisper(harness, WHISPER_FRAMES);
+
+    assert.ok(harness.retainedGapSourceSpans.length > 0, 'the whisper run must keep gap audio');
+    assertSpansDisjoint(harness.retainedGapSourceSpans, 'retained gap');
+    assertSpansDisjoint(harness.retainedGapSpeechEvidenceSourceSpans, 'speech evidence');
+    assert.equal(harness.retainedGapSamples, sumSpanSamples(harness.retainedGapSourceSpans));
+    assert.ok(
+      harness.adaptivePhase === 'candidate' || harness.adaptiveProtectedSourceSpans.length === 0,
+      'a decided candidate must be promoted out of the protected set exactly once',
+    );
+  });
+});
+
+describe('adaptive VAD variable callbacks and spectral shape', () => {
+  const SAMPLES_PER_MS = 16;
+  // Real callbacks are not a fixed 10 ms: 85 ms and 108 ms alternate here.
+  const VARIABLE_CALLBACK_MS = [85, 108];
+  const NORMAL_CALLBACK_MS = [10];
+  const SUBFRAME_SAMPLES = 320;
+  // 40 ms per level and high-band leg, so each leg clears the whisper minimum.
+  const LEG_SAMPLES = 40 * SAMPLES_PER_MS;
+
+  function makeAdaptiveHarness(events) {
+    return makeHarness({
+      profile: 'adaptive',
+      diskRecovery: false,
+      trimTrailingSilenceOnStopEnabled: false,
+      onEvent: event => events.push(event),
+    });
+  }
+
+  function makeClock() {
+    return { samples: 0 };
+  }
+
+  function quietShapeAt() {
+    return { frameDb: -80, highBandRatioDb: -30 };
+  }
+
+  // Level and high-band ratio both alternate every leg: a varied whisper spectrum.
+  function whisperShapeAt(sample) {
+    const upperHalf = Math.floor(sample / LEG_SAMPLES) % 2 === 1;
+    return { frameDb: upperHalf ? -62 : -70, highBandRatioDb: upperHalf ? -16 : -8 };
+  }
+
+  // The level still alternates, but the high-band ratio never varies.
+  function flatSpectrumShapeAt(sample) {
+    const upperHalf = Math.floor(sample / LEG_SAMPLES) % 2 === 1;
+    return { frameDb: upperHalf ? -62 : -70, highBandRatioDb: -8 };
+  }
+
+  // Splits a callback into 320-sample subframes followed by one remainder, as the recorder does.
+  function subframesFor(startSample, sampleCount, shapeAt) {
+    const subframes = [];
+    for (let offset = 0; offset < sampleCount; offset += SUBFRAME_SAMPLES) {
+      const count = Math.min(SUBFRAME_SAMPLES, sampleCount - offset);
+      subframes.push({ sampleCount: count, ...shapeAt(startSample + offset) });
+    }
+    return subframes;
+  }
+
+  function driveCallback(harness, clock, durationMs, shapeAt) {
+    const sampleCount = Math.round(durationMs * SAMPLES_PER_MS);
+    const frameShape = shapeAt(clock.samples);
+    harness.drive(frameShape.frameDb, sampleCount / 16_000, {
+      highBandRatioDb: frameShape.highBandRatioDb,
+      adaptiveSubframes: subframesFor(clock.samples, sampleCount, shapeAt),
+    });
+    clock.samples += sampleCount;
+  }
+
+  function driveForMs(harness, clock, durationsMs, totalMs, shapeAt) {
+    const endSample = clock.samples + Math.round(totalMs * SAMPLES_PER_MS);
+    for (let index = 0; clock.samples < endSample; index += 1) {
+      driveCallback(harness, clock, durationsMs[index % durationsMs.length], shapeAt);
+    }
+  }
+
+  // Drives quiet callbacks until the endpoint emits, and reports the silence it took.
+  function driveQuietUntilEndpoint(harness, events, clock, durationsMs) {
+    const silenceStart = clock.samples;
+    for (let index = 0; endpointEmissions(events).length === 0
+      && clock.samples - silenceStart < 5 * 16_000; index += 1) {
+      driveCallback(harness, clock, durationsMs[index % durationsMs.length], quietShapeAt);
+    }
+    return {
+      endpoint: endpointEmissions(events)[0],
+      silenceSamples: clock.samples - silenceStart,
+    };
+  }
+
+  // Quiet lead-in, a ~1.2 s whisper run, then quiet until the endpoint fires.
+  function runWhisperScenario(durationsMs, shapeAt = whisperShapeAt) {
+    const events = [];
+    const harness = makeAdaptiveHarness(events);
+    const clock = makeClock();
+    driveForMs(harness, clock, durationsMs, 200, quietShapeAt);
+    const whisperStart = clock.samples;
+    driveForMs(harness, clock, durationsMs, 1_200, shapeAt);
+    const whisperSamples = clock.samples - whisperStart;
+    const { endpoint, silenceSamples } = driveQuietUntilEndpoint(
+      harness,
+      events,
+      clock,
+      durationsMs,
+    );
+    return { harness, events, endpoint, whisperSamples, silenceSamples };
+  }
+
+  it('onset and offset: variable 85/108 ms callbacks confirm whisper and end at the endpoint', () => {
+    const run = runWhisperScenario(VARIABLE_CALLBACK_MS);
+
+    assert.ok(run.endpoint, 'whisper speech must end at the endpoint');
+    assert.ok(
+      run.endpoint.n >= run.whisperSamples,
+      `endpoint emitted ${run.endpoint.n} samples; expected at least ${run.whisperSamples}`,
+    );
+    assert.equal(run.harness.effectiveVADSource, 'adaptive');
+    assert.equal(run.events.some(event => event.k === 'adaptive_fallback_dsp'), false);
+  });
+
+  it('normal timing: 10 ms callbacks with the same whisper shape reach the endpoint', () => {
+    const run = runWhisperScenario(NORMAL_CALLBACK_MS);
+
+    assert.ok(run.endpoint, 'whisper speech must end at the endpoint');
+    assert.ok(run.endpoint.n >= run.whisperSamples);
+  });
+
+  it('offset timing: variable callbacks end speech within one callback of normal timing', () => {
+    const variable = runWhisperScenario(VARIABLE_CALLBACK_MS);
+    const normal = runWhisperScenario(NORMAL_CALLBACK_MS);
+    const largestCallbackSamples = Math.max(...VARIABLE_CALLBACK_MS) * SAMPLES_PER_MS;
+
+    assert.ok(variable.endpoint && normal.endpoint, 'both timings must reach the endpoint');
+    assert.ok(
+      Math.abs(variable.silenceSamples - normal.silenceSamples) <= largestCallbackSamples,
+      `silence to endpoint differs by ${variable.silenceSamples - normal.silenceSamples} samples`,
+    );
+  });
+
+  it('spectral shape: a flat high-band ratio over variable callbacks never ends speech', () => {
+    const events = [];
+    const harness = makeAdaptiveHarness(events);
+    const clock = makeClock();
+    driveForMs(harness, clock, VARIABLE_CALLBACK_MS, 200, quietShapeAt);
+    driveForMs(harness, clock, VARIABLE_CALLBACK_MS, 1_200, flatSpectrumShapeAt);
+    const { endpoint } = driveQuietUntilEndpoint(harness, events, clock, VARIABLE_CALLBACK_MS);
+
+    assert.equal(endpoint, undefined, 'without spectral variation, whisper must not confirm');
+  });
+
+  it('stop: a 170 ms unconfirmed candidate under 85/108 ms callbacks is kept by the stop flush', () => {
+    const events = [];
+    const harness = makeAdaptiveHarness(events);
+    const clock = makeClock();
+    // The whisper run reaches the 160 ms onset support, so a candidate exists. Its span
+    // stays under the 200 ms confirmation span, so it is still pending at stop and the
+    // stop flush must keep it through the stop-candidate criterion.
+    driveCallback(harness, clock, 108, quietShapeAt);
+    driveForMs(harness, clock, [85], 170, whisperShapeAt);
+    const stopEmissions = emitEvents(stopHarness(harness, events));
+
+    assert.ok(
+      stopEmissions.some(event => event.n > 0),
+      'an accepted pending candidate must reach the stop flush',
+    );
   });
 });

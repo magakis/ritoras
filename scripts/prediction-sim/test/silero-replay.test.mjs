@@ -64,3 +64,37 @@ describe('Silero VAD replay handling', () => {
     assert.ok(replay.metrics);
   });
 });
+
+describe('Adaptive VAD replay handling', () => {
+  it('keeps adaptive as its own source and maps unknown sources to DSP', () => {
+    const adaptive = normalizeConfig({ ...SHIPPING_SESSION_CONFIG, vadSource: 'adaptive' });
+    const unknown = normalizeConfig({ ...SHIPPING_SESSION_CONFIG, vadSource: 'bogus' });
+
+    assert.equal(adaptive.recorderConfig.vadSource, 'adaptive');
+    assert.equal(unknown.recorderConfig.vadSource, 'dsp');
+  });
+
+  it('skips adaptive sessions even without Silero probability telemetry', () => {
+    const config = { ...SHIPPING_SESSION_CONFIG, vadSource: 'adaptive' };
+    const session = makeSession(config, [{ t: 'f', q: 0, dt: 0.01, db: -80 }]);
+
+    const replay = replaySession(session, config, { compare: false });
+
+    assert.equal(replay.status, 'unsupported_skipped');
+    assert.match(replay.reason, /Adaptive-sourced sessions/);
+  });
+
+  it('skips sessions that fell back from adaptive to DSP instead of replaying them as DSP', () => {
+    const config = {
+      ...SHIPPING_SESSION_CONFIG,
+      vadSource: 'adaptive',
+      effectiveVADSource: 'adaptive_fallback_dsp',
+    };
+    const session = makeSession(config, [{ t: 'f', q: 0, dt: 0.01, db: -80 }]);
+
+    const replay = replaySession(session, config, { compare: false });
+
+    assert.equal(replay.status, 'unsupported_skipped');
+    assert.match(replay.reason, /Adaptive-sourced sessions/);
+  });
+});

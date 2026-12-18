@@ -5,6 +5,7 @@ import {
   VAD_LOUD_FLOOR_REGIME_DB,
   VAD_WHISPER_HPF_CUTOFF_HZ,
   VADThresholdGate,
+  VADWhisperDetector,
 } from './vad-gate.mjs';
 import { StreamingEndpoint } from './streaming-endpoint.mjs';
 import {
@@ -13,6 +14,24 @@ import {
   IDLE_GAP_TELEMETRY_PEAK_ABOVE_FLOOR_DB,
 } from './vad-idle-gap.mjs';
 import { SileroEvidenceProcessor, normalizeSileroEvidenceConfig } from './silero-evidence.mjs';
+
+// Adaptive reads the callback as fixed ~20 ms acoustic slices (320 samples at 16 kHz).
+// Like the Swift measureAdaptiveSubframes, full 320-sample slices are followed by one
+// remainder slice; slices are never stretched to fill the callback evenly.
+const ADAPTIVE_SUBFRAME_SAMPLES = 320;
+// Per-callback combine rule: the strongest selected evidence across slices wins.
+const ADAPTIVE_EVIDENCE_RANK = { silence: 0, continuing: 1, strong: 2 };
+
+function adaptiveSubframeSampleCounts(frameSamples) {
+  const counts = [];
+  let remaining = Math.max(0, Math.round(frameSamples));
+  while (remaining > 0) {
+    const count = Math.min(ADAPTIVE_SUBFRAME_SAMPLES, remaining);
+    counts.push(count);
+    remaining -= count;
+  }
+  return counts;
+}
 
 // This chunk splitter segments a continuous audio stream for streaming ASR.
 // Optional VAD silence filtering applies only between chunks; pauses inside an
@@ -380,11 +399,16 @@ export function makeRecorderHarness({
   onSlowOnsetDiagnostic,
 } = {}) {
   const recorderFrameDuration = frameMs / 1000;
-  const requestedVADSource = recorderConfig.vadSource === 'silero' ? 'silero' : 'dsp';
+  const requestedVADSource = recorderConfig.vadSource === 'silero'
+    ? 'silero'
+    : recorderConfig.vadSource === 'adaptive' ? 'adaptive' : 'dsp';
   const effectiveVADSource = requestedVADSource === 'silero'
     && recorderConfig.effectiveVADSource === 'silero_fallback_dsp'
     ? 'silero_fallback_dsp'
-    : requestedVADSource;
+    : requestedVADSource === 'adaptive'
+      && recorderConfig.effectiveVADSource === 'adaptive_fallback_dsp'
+      ? 'adaptive_fallback_dsp'
+      : requestedVADSource;
   const sileroConfiguration = normalizeSileroEvidenceConfig(recorderConfig);
   const featureEnabled = Boolean(utteranceRelativeResetEnabled && endpointMachineEnabled);
   const utteranceEstablishSamples = clampInteger(
@@ -409,6 +433,15 @@ export function makeRecorderHarness({
     sileroConfiguration,
     sileroEvidenceProcessor: new SileroEvidenceProcessor(recorderConfig),
     latestSileroDecision: null,
+    whisperDetector: new VADWhisperDetector(),
+    adaptivePhase: 'idle',
+    adaptiveShadowOutput: null,
+    adaptiveStopCandidateAccepted: false,
+    // Mirrors Swift adaptiveLatestDetectorOutput / adaptiveCandidateStartSample /
+    // adaptiveProtectedSourceSpans: undecided candidate audio held out of shedding.
+    adaptiveLatestDetectorOutput: null,
+    adaptiveCandidateStartSample: null,
+    adaptiveProtectedSourceSpans: [],
     gate,
     endpoint,
     endpointMachineEnabled,
@@ -554,7 +587,8 @@ export function makeRecorderHarness({
     quietLatchStartFloorDb: null,
     quietLatchCoverageMs: 0,
     sawReanchorDuringUtterance: false,
-    primingComplete: effectiveVADSource === 'silero' || gate.snapshot.floorDb === null,
+    primingComplete: effectiveVADSource === 'silero' || effectiveVADSource === 'adaptive'
+      || gate.snapshot.floorDb === null,
     sessionConfig: null,
 
     emitEvent(event) {
@@ -678,8 +712,12 @@ export function makeRecorderHarness({
       this.gate.resetFloorAfterRouteChange();
       this.sileroEvidenceProcessor.reset();
       this.latestSileroDecision = null;
+      this.whisperDetector.reset();
+      this.adaptivePhase = 'idle';
+      this.adaptiveStopCandidateAccepted = false;
+      this.resetAdaptiveFrameState();
       this.resetUtteranceLevelReference();
-      this.primingComplete = this.effectiveVADSource === 'silero'
+      this.primingComplete = this.isModelBacked()
         || this.gate.snapshot.floorDb === null;
       this.contiguousTrailingSilenceSamples = 0;
       this.contiguousTrailingSilenceMinimumDb = null;
@@ -849,7 +887,7 @@ export function makeRecorderHarness({
       physicalTrailingSilenceSamples,
     ) {
       const sourceStartSample = this.sessionElapsedSamples - Math.round(frameDuration * 16000);
-      const record = this.effectiveVADSource === 'silero'
+      const record = this.isModelBacked()
         ? {
           t: 'f',
           q: this.frameSequence,
@@ -900,9 +938,20 @@ export function makeRecorderHarness({
             ?? this.endpoint.accumulatedAmbiguousCreditSamples,
           ts: physicalTrailingSilenceSamples,
         };
-      if (this.effectiveVADSource === 'silero') {
+      if (this.isModelBacked()) {
         copyOptional(record, 'pr', this.latestSileroDecision?.rawProbability);
         copyOptional(record, 'pm', this.latestSileroDecision?.smoothedProbability);
+        if (this.effectiveVADSource === 'adaptive') {
+          // Mirrors VADTelemetryFrame's adaptive fields. The shadow DSP output is present on
+          // every Adaptive frame; the phase comes from the latest whisper subframe.
+          const shadowFloorDb = this.adaptiveShadowOutput?.floorDb;
+          if (Number.isFinite(shadowFloorDb)) record.sfl = shadowFloorDb;
+          copyOptional(record, 'se', this.adaptiveShadowOutput?.evidence);
+          copyOptional(record, 'ap', this.adaptivePhase);
+          const supportSeconds = this.adaptiveLatestDetectorOutput?.supportSeconds;
+          if (Number.isFinite(supportSeconds)) record.as = supportSeconds;
+          copyOptional(record, 'acs', this.adaptiveCandidateStartSample);
+        }
       } else {
         copyOptional(record, 'fl', output.floorDb);
         copyOptional(record, 'ur', this.utteranceLevelReferenceDb);
@@ -1059,7 +1108,12 @@ export function makeRecorderHarness({
         // The retained post-roll tail has only aggregate peak evidence, so keep it whole.
         evidenceSpans = gapSourceSpans;
       }
-      const keptSourceSpans = normalizeSourceSpans([...preRollSpans, ...evidenceSpans]);
+      // Protected spans are undecided, not speech: they keep PCM without marking evidence.
+      const keptSourceSpans = normalizeSourceSpans([
+        ...preRollSpans,
+        ...evidenceSpans,
+        ...this.adaptiveProtectedSourceSpans,
+      ]);
       for (const span of gapSourceSpans) {
         for (const filteredSpan of uncoveredSourceSpans(
           span.startSample,
@@ -1091,8 +1145,42 @@ export function makeRecorderHarness({
       this.retainedGapStartSessionSamples = null;
       this.retainedGapSourceSpans.length = 0;
       this.retainedGapSpeechEvidenceSourceSpans.length = 0;
+      this.adaptiveProtectedSourceSpans.length = 0;
       this.retainedGapEvidenceSamples = 0;
       this.retainedGapPeakAboveFloorDb = null;
+    },
+
+    // Mirrors Swift protectAdaptiveDecisionWindow: candidate audio from first support through
+    // the current frame is protected. Leaving the candidate phase decides it.
+    protectAdaptiveDecisionWindow(throughSample) {
+      if (this.adaptivePhase === 'candidate') {
+        if (this.adaptiveCandidateStartSample === null) return;
+        const windowStart = this.adaptiveCandidateStartSample;
+        const startSample = Math.max(windowStart, this.retainedGapStartSessionSamples ?? windowStart);
+        if (throughSample <= startSample) return;
+        appendSourceSpan(this.adaptiveProtectedSourceSpans, { startSample, endSample: throughSample });
+      } else if (this.adaptiveProtectedSourceSpans.length > 0 && this.adaptivePhase !== 'idle') {
+        this.promoteProtectedAdaptiveSpansToEvidence();
+      }
+    },
+
+    // Mirrors Swift promoteProtectedAdaptiveSpansToEvidence: with filtering enabled the confirmed
+    // span becomes speech evidence; without filtering it only stops holding the gap.
+    promoteProtectedAdaptiveSpansToEvidence() {
+      if (this.vadSilenceFilteringEnabled) {
+        this.retainedGapSpeechEvidenceSourceSpans = normalizeSourceSpans([
+          ...this.retainedGapSpeechEvidenceSourceSpans,
+          ...this.adaptiveProtectedSourceSpans,
+        ]);
+      }
+      this.adaptiveProtectedSourceSpans.length = 0;
+    },
+
+    // Mirrors Swift resetAdaptiveDetector for the frame-level adaptive state.
+    resetAdaptiveFrameState() {
+      this.adaptiveLatestDetectorOutput = null;
+      this.adaptiveCandidateStartSample = null;
+      this.adaptiveProtectedSourceSpans.length = 0;
     },
 
     retainedGapHasSpeechEvidence() {
@@ -1185,33 +1273,132 @@ export function makeRecorderHarness({
         return;
       }
       if (filterEligible && !this.retainedGapHasLocalSpeechEvidence()) {
+        // Protected adaptive spans survive the filter, so pending audio is kept.
         this.filterRetainedGapToPreRollAndSpeechEvidence();
         if (this.retainedGapSamples === 0) this.clearRetainedGap();
       } else if (!this.retainedGapHasSpeechEvidence()) {
-        this.shedRetainedGap();
+        // Undecided adaptive evidence keeps the gap until its onset decision resolves.
+        if (this.adaptiveProtectedSourceSpans.length === 0) this.shedRetainedGap();
       } else {
         this.moveRetainedGapToAccumulator();
       }
+    },
+
+    isModelBacked() {
+      return this.effectiveVADSource === 'silero' || this.effectiveVADSource === 'adaptive';
+    },
+
+    adaptiveDecisionPending() {
+      return this.effectiveVADSource === 'adaptive'
+        && (this.adaptivePhase === 'candidate' || this.adaptivePhase === 'whisper');
+    },
+
+    fallBackAdaptiveToDsp() {
+      this.effectiveVADSource = 'adaptive_fallback_dsp';
+      this.whisperDetector.reset();
+      this.adaptivePhase = 'idle';
+      this.adaptiveStopCandidateAccepted = false;
+      this.resetAdaptiveFrameState();
+      this.latestSileroDecision = null;
+      this.emitEvent({
+        t: 'ev',
+        k: 'adaptive_fallback_dsp',
+        r: 'model_fault',
+        tm: this.sessionElapsedSamples / 16,
+      });
+    },
+
+    // Feeds every ~20 ms slice of one callback through the pure whisper detector. The
+    // latest smoothed Silero evidence applies to all slices; the strongest slice wins.
+    processAdaptiveCallback({
+      frameStartSamples,
+      frameSamples,
+      frameDb,
+      highBandRatioDb,
+      adaptiveSubframes,
+    }) {
+      const defaultCounts = adaptiveSubframeSampleCounts(frameSamples);
+      const slices = Array.isArray(adaptiveSubframes) && adaptiveSubframes.length > 0
+        ? adaptiveSubframes
+        : defaultCounts.map(sampleCount => ({ sampleCount, frameDb, highBandRatioDb }));
+      const sileroEvidence = this.latestSileroDecision?.evidence ?? null;
+      // Mirrors Swift previousEndpointState != .idle, so onsetPending counts as active.
+      const endpointActive = this.endpoint.state !== 'idle';
+      const endpointOnsetPending = this.endpoint.state === 'onsetPending';
+      let selected = 'silence';
+      let lastOutput = null;
+      let sliceStart = frameStartSamples;
+      for (let index = 0; index < slices.length; index += 1) {
+        const slice = slices[index];
+        const sampleCount = Number.isFinite(slice.sampleCount)
+          ? slice.sampleCount
+          : (defaultCounts[index] ?? 0);
+        lastOutput = this.whisperDetector.process({
+          sourceOffsetSeconds: sliceStart / 16000,
+          durationSeconds: sampleCount / 16000,
+          frameDb: slice.frameDb,
+          highBandRatioDb: slice.highBandRatioDb,
+          sileroEvidence,
+          endpointActive,
+        });
+        sliceStart += sampleCount;
+        let evidence = lastOutput.selectedEvidence;
+        if (evidence === 'continuing' && lastOutput.phase === 'whisper' && endpointOnsetPending) {
+          evidence = 'strong';
+        }
+        if (ADAPTIVE_EVIDENCE_RANK[evidence] > ADAPTIVE_EVIDENCE_RANK[selected]) {
+          selected = evidence;
+        }
+      }
+      this.adaptivePhase = lastOutput.phase;
+      this.adaptiveStopCandidateAccepted = lastOutput.stopCandidateAccepted;
+      this.adaptiveLatestDetectorOutput = lastOutput;
+      // Candidate start is state: the latest subframe decides it. Idle releases the protected window
+      // without marking speech (Swift runAdaptiveDetector).
+      this.adaptiveCandidateStartSample = lastOutput.candidateStartSeconds === null
+        ? null
+        : Math.round(lastOutput.candidateStartSeconds * 16000);
+      if (lastOutput.phase === 'idle') {
+        this.adaptiveProtectedSourceSpans.length = 0;
+      }
+      return selected;
     },
 
     drive(frameDb, frameDuration = recorderFrameDuration, {
       highBandRatioDb = null,
       sileroProbability = null,
       sileroProbabilities = [],
+      adaptiveSubframes = null,
     } = {}) {
       const frameSamples = Math.round(frameDuration * 16000);
       const frameStartSamples = this.sessionElapsedSamples;
       const previousState = this.endpoint.state;
       const previousFrameDb = this.previousProcessedFrameDb;
       const previousGateEvidence = this.gate.snapshot.evidence;
-      if (this.effectiveVADSource === 'silero') {
-        const probabilities = Array.isArray(sileroProbabilities)
-          ? [...sileroProbabilities]
-          : [];
-        if (sileroProbability !== null && sileroProbability !== undefined) {
-          probabilities.push(sileroProbability);
-        }
+      const probabilities = Array.isArray(sileroProbabilities)
+        ? [...sileroProbabilities]
+        : [];
+      if (sileroProbability !== null && sileroProbability !== undefined) {
+        probabilities.push(sileroProbability);
+      }
+      // A non-finite probability is a model fault. Adaptive falls back before this frame
+      // is consumed, so the frame reaches the DSP gate exactly once.
+      if (this.effectiveVADSource === 'adaptive'
+        && probabilities.some(probability => !Number.isFinite(probability))) {
+        this.fallBackAdaptiveToDsp();
+      }
+      if (this.isModelBacked()) {
         this.latestSileroDecision = this.sileroEvidenceProcessor.consumeMany(probabilities);
+      }
+      let adaptiveEvidence = null;
+      if (this.effectiveVADSource === 'adaptive') {
+        adaptiveEvidence = this.processAdaptiveCallback({
+          frameStartSamples,
+          frameSamples,
+          frameDb,
+          highBandRatioDb,
+          adaptiveSubframes,
+        });
       }
       const adjacentStepDb = previousFrameDb === null
         ? null
@@ -1228,20 +1415,33 @@ export function makeRecorderHarness({
       }
       this.slowOnsetTriggerTime = null;
       const primingWasComplete = this.primingComplete;
-      const output = this.effectiveVADSource === 'silero'
-        ? makeSileroOutput(this.latestSileroDecision)
+      // Adaptive runs the DSP gate as a shadow: it owns priming and floor tracking, but its
+      // votes never reach the endpoint. Silero bypasses the gate entirely.
+      let shadowOutput = null;
+      if (this.effectiveVADSource === 'adaptive') {
+        shadowOutput = this.gate.process(frameDb, frameDuration, {
+          highBandRatioDb,
+          withinUtteranceContext: previousState === 'speechActive' || previousState === 'endPending',
+        });
+      }
+      this.adaptiveShadowOutput = shadowOutput;
+      const output = this.isModelBacked()
+        ? makeSileroOutput(this.effectiveVADSource === 'adaptive'
+          ? { evidence: adaptiveEvidence }
+          : this.latestSileroDecision)
         : this.gate.process(frameDb, frameDuration, {
           highBandRatioDb,
           withinUtteranceContext: previousState === 'speechActive' || previousState === 'endPending',
         });
-      const completedPrimingNow = output.didCompletePriming;
+      const gateOutput = this.isModelBacked() ? shadowOutput : output;
+      const completedPrimingNow = Boolean(gateOutput?.didCompletePriming);
       this.primingComplete ||= completedPrimingNow;
       if (completedPrimingNow) {
         this.emitEvent({
           t: 'ev',
           k: 'priming_complete',
-          r: output.primingEndedAtCap ? 'duration_cap' : 'quiet_floor_seed',
-          tm: output.primingDurationSeconds * 1000,
+          r: gateOutput.primingEndedAtCap ? 'duration_cap' : 'quiet_floor_seed',
+          tm: gateOutput.primingDurationSeconds * 1000,
         });
       }
       if (!primingWasComplete && !this.headLive) {
@@ -1271,6 +1471,8 @@ export function makeRecorderHarness({
           }
         }
       }
+      // Swift drains the gate's reanchor flag whenever a gate output exists: DSP, and the
+      // Adaptive shadow gate. Only Silero bypasses the gate.
       const reanchorEvent = this.effectiveVADSource === 'silero'
         ? false
         : this.gate.takePendingReanchorEvent();
@@ -1478,7 +1680,7 @@ export function makeRecorderHarness({
         && latchedContinuingOnset
         ? 'strong'
         : output.evidence;
-      const slowOnsetTriggered = this.effectiveVADSource !== 'silero'
+      const slowOnsetTriggered = !this.isModelBacked()
         && this.updateSlowOnsetEvidence(frameDb, output.floorDb, frameDuration);
       const slowEvidenceAfterMs = this.slowOnsetHistory.reduce(
         (total, frame) => total + frame.end - frame.start,
@@ -1526,7 +1728,7 @@ export function makeRecorderHarness({
       if (output.speechShaped && endpointEvidence === 'silence') {
         endpointEvidence = 'continuing';
       }
-      if (this.effectiveVADSource !== 'silero') {
+      if (!this.isModelBacked()) {
         endpointEvidence = classifyEndPendingEvidence({
           endpointState: previousState,
           evidence: endpointEvidence,
@@ -1545,10 +1747,10 @@ export function makeRecorderHarness({
           frameDuration,
         });
       }
-      let qualificationState = this.effectiveVADSource === 'silero'
+      let qualificationState = this.isModelBacked()
         ? null
         : this.utteranceRelativeResetEnabled ? 'establishing' : 'disabled';
-      if (this.endpointMachineEnabled && this.effectiveVADSource !== 'silero') {
+      if (this.endpointMachineEnabled && !this.isModelBacked()) {
         const qualification = this.qualifyEndpointEvidence(
           endpointEvidence,
           output.evidence,
@@ -1639,15 +1841,20 @@ export function makeRecorderHarness({
           this.appendRetainedGap(
             frameSamples,
             frameStartSamples,
-            this.effectiveVADSource === 'silero'
+            this.isModelBacked()
               ? output.evidence
               : output.isSpeech || output.speechShaped ? 'continuing' : output.evidence,
             frameDb,
             output.floorDb,
           );
+          if (this.effectiveVADSource === 'adaptive') {
+            // Swift protects the candidate window right after appending the gap frame.
+            this.protectAdaptiveDecisionWindow(frameStartSamples + frameSamples);
+          }
           this.manageRetainedGapOverflow();
         }
         // Prevent the adaptive floor from chasing evidence held for a slow onset.
+        // Swift updates floor tracking whenever a gate output exists (DSP and Adaptive).
         if (this.effectiveVADSource !== 'silero') {
           this.gate.updateFloorTracking(
             frameDb,
@@ -1782,7 +1989,7 @@ export function makeRecorderHarness({
       }
       if (decision.type === 'startUtterance') {
         this.finishIdleGapRun();
-      } else if (this.effectiveVADSource !== 'silero'
+      } else if (!this.isModelBacked()
         && this.endpointMachineEnabled
         && previousState === 'idle'
         && this.endpoint.state === 'idle') {
@@ -1822,7 +2029,7 @@ export function makeRecorderHarness({
                     ? 'window_evicted_evidence'
                     : slowOnsetQualifies ? 'evidence_accumulating' : 'below_threshold',
       };
-      if (this.effectiveVADSource !== 'silero'
+      if (!this.isModelBacked()
         && typeof onSlowOnsetDiagnostic === 'function') {
         onSlowOnsetDiagnostic({
           frame: frameRecord,
@@ -1852,7 +2059,7 @@ export function makeRecorderHarness({
         if (!this.primingComplete && this.accumulatorSamples === 0) {
           this.emitEvent({ t: 'ev', k: 'discard', r: 'priming_window' });
           this.noteUtteranceEndedValues.push(this.utteranceQuietestStrongDb);
-          if (this.effectiveVADSource !== 'silero') {
+          if (!this.isModelBacked()) {
             this.gate.noteUtteranceEnded(
               this.utteranceQuietestStrongDb,
               this.contiguousTrailingSilenceMinimumDb,
@@ -1898,7 +2105,7 @@ export function makeRecorderHarness({
             trimmedTailSamples,
           );
           this.noteUtteranceEndedValues.push(this.utteranceQuietestStrongDb);
-          if (this.effectiveVADSource !== 'silero') {
+          if (!this.isModelBacked()) {
             this.gate.noteUtteranceEnded(
               this.utteranceQuietestStrongDb,
               this.contiguousTrailingSilenceMinimumDb,
@@ -2198,13 +2405,30 @@ export function makeRecorderHarness({
       return trimmedSamples;
     },
 
+    // An accepted adaptive stop candidate trims silence from the detector's last support, not from
+    // the DSP counter. Both clocks are session samples here. The min keeps this from trimming more
+    // than the counter alone would, and the legacy path keeps the counter unchanged.
+    stopTrailingSilenceSamples() {
+      const lastSupportSeconds = this.adaptiveLatestDetectorOutput?.lastSupportSeconds;
+      if (!this.adaptiveStopCandidateAccepted || !Number.isFinite(lastSupportSeconds)) {
+        return this.contiguousTrailingSilenceSamples;
+      }
+      const lastSupportSample = Math.round(lastSupportSeconds * 16000);
+      return Math.min(
+        this.contiguousTrailingSilenceSamples,
+        Math.max(0, this.sessionElapsedSamples - lastSupportSample),
+      );
+    },
+
     flush() {
       this.previousProcessedFrameDb = null;
       this.quietLatchRisingEdgeAtSessionSamples = null;
       this.quietLatchRisingEdgeSeen = false;
       const stopSnapshot = {
-        hasPendingSpeechEvidence: this.speechSamples > 0 || this.retainedGapHasSpeechEvidence(),
-        contiguousTrailingSilenceSamples: this.contiguousTrailingSilenceSamples,
+        // An unfinished adaptive candidate counts only under the shorter resume criterion.
+        hasPendingSpeechEvidence: this.speechSamples > 0 || this.retainedGapHasSpeechEvidence()
+          || this.adaptiveStopCandidateAccepted,
+        contiguousTrailingSilenceSamples: this.stopTrailingSilenceSamples(),
         lastEmittedEndSample: this.sourcePositionWatermark,
         sessionEndSample: this.sessionElapsedSamples,
       };
@@ -2294,7 +2518,7 @@ export function makeRecorderHarness({
       this.emittedTotalMs = sampleCount / 16;
       if (this.speechSamples > 0) {
         this.noteUtteranceEndedValues.push(this.utteranceQuietestStrongDb);
-        if (this.effectiveVADSource !== 'silero') {
+        if (!this.isModelBacked()) {
           this.gate.noteUtteranceEnded(
             this.utteranceQuietestStrongDb,
             this.contiguousTrailingSilenceMinimumDb,

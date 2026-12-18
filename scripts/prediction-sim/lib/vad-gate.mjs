@@ -44,7 +44,7 @@ export const VAD_ADAPTIVE_FLAT_SPREAD_DB_MIN = 3.0;
 export const VAD_ADAPTIVE_FLAT_SPREAD_DB_MAX = 8.0;
 export const VAD_ADAPTIVE_IMPLAUSIBLE_SPEECH_S = 8.0;
 export const VAD_WHISPER_HPF_CUTOFF_HZ = 1800.0;
-export const VAD_WHISPER_HIGH_BAND_RATIO_DB_DEFAULT = -6.0;
+export const VAD_WHISPER_HIGH_BAND_RATIO_DB_DEFAULT = -8.0;
 export const VAD_WHISPER_MODULATION_SPREAD_DB = 2.5;
 export const VAD_WHISPER_CONTEXT_MS = 150;
 const TIME_BOUNDARY_EPSILON_S = 1e-9;
@@ -154,6 +154,295 @@ export function makeVadGateConfig(partial = {}) {
     whisperContextMs: VAD_WHISPER_CONTEXT_MS,
     ...(partial ?? {}),
   };
+}
+
+// Adaptive whisper evidence. Mirrors VADWhisperDetector in shared/VADGate.swift.
+// Keeps scalar supported frames only (no PCM). The high-band ratio is not a per-frame
+// gate: a frame needs only the floor below. The window must show spectral shape that
+// varies: a high-band frame at or above the threshold, a high-band spread of at least
+// VAD_WHISPER_SPECTRAL_SPREAD_DB, and a level spread of at least VAD_WHISPER_LEVEL_SPREAD_DB.
+// High band on every modulated frame is not required.
+export const VAD_WHISPER_LEVEL_MIN_DB = -85;
+export const VAD_WHISPER_LEVEL_MAX_DB = -40;
+export const VAD_WHISPER_HIGH_BAND_FLOOR_BELOW_THRESHOLD_DB = 10.0;
+export const VAD_WHISPER_SPECTRAL_SPREAD_DB = 6.0;
+export const VAD_WHISPER_LEVEL_SPREAD_DB = 8.0;
+export const VAD_WHISPER_WINDOW_S = 0.32;
+export const VAD_WHISPER_ONSET_SUPPORT_S = 0.16;
+export const VAD_WHISPER_RESUME_SUPPORT_S = 0.10;
+export const VAD_WHISPER_MIN_LEG_S = 0.04;
+export const VAD_WHISPER_MIN_LEGS = 2;
+export const VAD_WHISPER_ONSET_CONFIRM_S = 0.20;
+export const VAD_WHISPER_PREFERENCE_EXPIRY_S = 5.0;
+export const VAD_WHISPER_MAX_ENTRIES = 512;
+const WHISPER_TIME_EPSILON_S = 1e-9;
+
+// Counts completed legs (swings of at least spreadDb after a run of at least
+// VAD_WHISPER_MIN_LEG_S). Returns the count and the start of the newest counted reversal.
+function whisperModulationLegs(entries, spreadDb) {
+  let legs = 0;
+  let lastLegSeconds = null;
+  let hasPivot = false;
+  let pivotDb = 0;
+  let pivotStart = 0;
+  let runDb = 0;
+  let runStart = 0;
+  let direction = 0;
+  for (const entry of entries) {
+    if (!hasPivot) {
+      hasPivot = true;
+      pivotDb = entry.db;
+      pivotStart = entry.startSeconds;
+      runDb = entry.db;
+      runStart = entry.startSeconds;
+      continue;
+    }
+    if (direction === 0) {
+      if (entry.db - pivotDb >= spreadDb) direction = 1;
+      else if (pivotDb - entry.db >= spreadDb) direction = -1;
+      if (direction !== 0) {
+        runDb = entry.db;
+        runStart = entry.startSeconds;
+      }
+      continue;
+    }
+    if (direction * (entry.db - runDb) > 0) {
+      runDb = entry.db;
+      runStart = entry.startSeconds;
+      continue;
+    }
+    if (direction * (runDb - entry.db) >= spreadDb) {
+      if (runStart - pivotStart >= VAD_WHISPER_MIN_LEG_S - WHISPER_TIME_EPSILON_S) {
+        legs += 1;
+        lastLegSeconds = entry.startSeconds;
+      }
+      pivotDb = runDb;
+      pivotStart = runStart;
+      direction = -direction;
+      runDb = entry.db;
+      runStart = entry.startSeconds;
+    }
+  }
+  return { legs, lastLegSeconds };
+}
+
+export class VADWhisperDetector {
+  constructor({
+    whisperHighBandRatioDb = VAD_WHISPER_HIGH_BAND_RATIO_DB_DEFAULT,
+    whisperModulationSpreadDb = VAD_WHISPER_MODULATION_SPREAD_DB,
+    whisperContextSeconds = VAD_WHISPER_CONTEXT_MS / 1000,
+  } = {}) {
+    this.highBandRatioThresholdDb = whisperHighBandRatioDb;
+    this.modulationSpreadDb = whisperModulationSpreadDb;
+    this.bridgeSeconds = whisperContextSeconds;
+    this.resetState();
+  }
+
+  reset() {
+    this.resetState();
+  }
+
+  resetState() {
+    this.entries = [];
+    this.lastEndSeconds = null;
+    this.lastSupportSeconds = null;
+    this.latestEvidence = 'silence';
+    this.candidate = null;
+    this.normalLocked = false;
+    this.whisperActive = false;
+    this.preferenceActive = false;
+    this.lastWitnessSeconds = null;
+  }
+
+  process({
+    sourceOffsetSeconds,
+    durationSeconds,
+    frameDb,
+    highBandRatioDb,
+    sileroEvidence = null,
+    endpointActive = false,
+  }) {
+    if (!Number.isFinite(sourceOffsetSeconds) || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+      this.resetState();
+      return this.output('silence', false, null);
+    }
+    const start = sourceOffsetSeconds;
+    const end = start + durationSeconds;
+    if (this.lastEndSeconds !== null && Math.abs(start - this.lastEndSeconds) > WHISPER_TIME_EPSILON_S) {
+      this.resetState();
+    }
+    this.lastEndSeconds = end;
+    if (sileroEvidence !== null) this.latestEvidence = sileroEvidence;
+
+    const highBandFloorDb = this.highBandRatioThresholdDb - VAD_WHISPER_HIGH_BAND_FLOOR_BELOW_THRESHOLD_DB;
+    const supported = Number.isFinite(frameDb) && Number.isFinite(highBandRatioDb)
+      && frameDb >= VAD_WHISPER_LEVEL_MIN_DB && frameDb <= VAD_WHISPER_LEVEL_MAX_DB
+      && highBandRatioDb >= highBandFloorDb;
+    if (supported) {
+      this.entries.push({ startSeconds: start, endSeconds: end, db: frameDb, hbrDb: highBandRatioDb });
+      this.lastSupportSeconds = end;
+    }
+    this.pruneEntries(end);
+
+    // Strong Silero locks normal speech. The lock releases only when the endpoint is
+    // idle and Silero is no longer strong, which covers failed normal onsets.
+    if (this.latestEvidence === 'strong') {
+      this.normalLocked = true;
+      this.preferenceActive = false;
+    } else if (!endpointActive) {
+      this.normalLocked = false;
+    }
+    if (this.normalLocked) {
+      this.enterNormalLocked();
+      return this.output(this.latestEvidence, supported, null);
+    }
+
+    if (!this.whisperActive && this.preferenceActive && this.lastWitnessSeconds !== null
+      && end - this.lastWitnessSeconds > VAD_WHISPER_PREFERENCE_EXPIRY_S) {
+      this.preferenceActive = false;
+    }
+
+    const required = this.preferenceActive ? VAD_WHISPER_RESUME_SUPPORT_S : VAD_WHISPER_ONSET_SUPPORT_S;
+    let witness = this.isWitness(supported, end, required);
+    let selected = 'silence';
+    let confirmedOnset = null;
+
+    if (this.whisperActive) {
+      if (witness) this.lastWitnessSeconds = end;
+      if (this.lastWitnessSeconds !== null && end - this.lastWitnessSeconds <= this.bridgeSeconds + WHISPER_TIME_EPSILON_S) {
+        selected = 'continuing';
+      } else {
+        this.whisperActive = false;
+      }
+    } else {
+      if (this.candidate !== null) {
+        const gapEnd = witness ? start : end;
+        if (gapEnd - this.candidate.lastSupportSeconds > this.bridgeSeconds + WHISPER_TIME_EPSILON_S) {
+          // Failed onset: drop stale history, keep only this frame, grant no credit.
+          this.candidate = null;
+          this.entries = supported ? [{ startSeconds: start, endSeconds: end, db: frameDb, hbrDb: highBandRatioDb }] : [];
+          witness = false;
+        }
+      }
+      if (witness) {
+        if (this.candidate !== null) {
+          this.candidate.lastSupportSeconds = end;
+        } else {
+          const contiguousStart = this.contiguousStart();
+          if (contiguousStart !== null) {
+            this.candidate = { startSeconds: contiguousStart, lastSupportSeconds: end };
+          }
+        }
+        this.lastWitnessSeconds = end;
+      }
+      if (this.candidate !== null && witness
+        && this.candidate.lastSupportSeconds - this.candidate.startSeconds >= VAD_WHISPER_ONSET_CONFIRM_S - WHISPER_TIME_EPSILON_S) {
+        confirmedOnset = this.candidate.startSeconds;
+        this.whisperActive = true;
+        this.preferenceActive = true;
+        this.candidate = null;
+        selected = 'strong';
+      } else if (this.candidate !== null) {
+        selected = 'silence';
+      }
+    }
+    return this.output(selected, supported, confirmedOnset);
+  }
+
+  pruneEntries(now) {
+    const cutoff = now - VAD_WHISPER_WINDOW_S;
+    let expired = 0;
+    while (expired < this.entries.length && this.entries[expired].endSeconds <= cutoff) expired += 1;
+    if (expired > 0) this.entries.splice(0, expired);
+    if (this.entries.length > VAD_WHISPER_MAX_ENTRIES) {
+      this.entries.splice(0, this.entries.length - VAD_WHISPER_MAX_ENTRIES);
+    }
+  }
+
+  stats() {
+    let support = 0;
+    for (const entry of this.entries) support += entry.endSeconds - entry.startSeconds;
+    const { legs, lastLegSeconds } = whisperModulationLegs(this.entries, this.modulationSpreadDb);
+    return { support, legs, lastLegSeconds, shapeVaried: this.shapeVaried() };
+  }
+
+  // Variable spectral shape over the window: some supported frame reaches the whisper
+  // high-band threshold, the window's high-band ratio spans at least the spectral spread,
+  // and its level spans at least the level spread. Noise windows stay under the level spread.
+  shapeVaried() {
+    let maxHbr = -Infinity;
+    let minHbr = Infinity;
+    let maxDb = -Infinity;
+    let minDb = Infinity;
+    for (const entry of this.entries) {
+      maxHbr = Math.max(maxHbr, entry.hbrDb);
+      minHbr = Math.min(minHbr, entry.hbrDb);
+      maxDb = Math.max(maxDb, entry.db);
+      minDb = Math.min(minDb, entry.db);
+    }
+    return maxHbr >= this.highBandRatioThresholdDb - WHISPER_TIME_EPSILON_S
+      && maxHbr - minHbr >= VAD_WHISPER_SPECTRAL_SPREAD_DB - WHISPER_TIME_EPSILON_S
+      && maxDb - minDb >= VAD_WHISPER_LEVEL_SPREAD_DB - WHISPER_TIME_EPSILON_S;
+  }
+
+  isWitness(supported, end, required) {
+    if (!supported) return false;
+    const stats = this.stats();
+    return stats.support >= required - WHISPER_TIME_EPSILON_S
+      && stats.legs >= VAD_WHISPER_MIN_LEGS
+      && stats.shapeVaried
+      && stats.lastLegSeconds !== null
+      && end - stats.lastLegSeconds <= this.bridgeSeconds + WHISPER_TIME_EPSILON_S;
+  }
+
+  contiguousStart() {
+    if (this.entries.length === 0) return null;
+    let index = this.entries.length - 1;
+    let startSeconds = this.entries[index].startSeconds;
+    while (index > 0) {
+      const previous = this.entries[index - 1];
+      if (this.entries[index].startSeconds - previous.endSeconds > this.bridgeSeconds + WHISPER_TIME_EPSILON_S) break;
+      startSeconds = previous.startSeconds;
+      index -= 1;
+    }
+    return startSeconds;
+  }
+
+  enterNormalLocked() {
+    this.candidate = null;
+    this.whisperActive = false;
+    this.entries = [];
+  }
+
+  output(selected, supported, confirmedOnset) {
+    const stats = this.stats();
+    const end = this.lastEndSeconds ?? 0;
+    let phase = 'idle';
+    if (this.normalLocked) phase = 'normal';
+    else if (this.whisperActive) phase = 'whisper';
+    else if (this.candidate !== null) phase = 'candidate';
+    let stopCandidateAccepted = false;
+    if (this.candidate !== null && !this.normalLocked) {
+      stopCandidateAccepted = end - this.candidate.lastSupportSeconds <= this.bridgeSeconds + WHISPER_TIME_EPSILON_S
+        && stats.support >= VAD_WHISPER_RESUME_SUPPORT_S - WHISPER_TIME_EPSILON_S
+        && stats.legs >= VAD_WHISPER_MIN_LEGS
+        && stats.shapeVaried
+        && stats.lastLegSeconds !== null
+        && end - stats.lastLegSeconds <= this.bridgeSeconds + WHISPER_TIME_EPSILON_S;
+    }
+    return {
+      phase,
+      selectedEvidence: selected,
+      supported,
+      candidateStartSeconds: this.candidate?.startSeconds ?? null,
+      lastSupportSeconds: this.lastSupportSeconds,
+      confirmedOnsetStartSeconds: confirmedOnset,
+      stopCandidateAccepted,
+      whisperPreferenceActive: this.preferenceActive,
+      supportSeconds: stats.support,
+      modulationLegs: stats.legs,
+    };
+  }
 }
 
 export class VADThresholdGate {
