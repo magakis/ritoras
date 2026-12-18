@@ -414,8 +414,10 @@ struct ChunkSplitterSettingsView: View {
             Text(
                 "Adaptive uses the same Silero CoreML thresholds and selects evidence automatically: "
                     + "strong speech starts normally, and a sustained quiet whisper with high-frequency modulation can start earlier. "
-                    + "If the model cannot load or fails, this session falls back to DSP with the DSP detection settings. "
-                    + "Changes take effect next session."
+                    + "All captured audio, including silence, is sent in order regardless of trim or filtering settings; "
+                    + "a pause cut is deferred until the next speech starts or you stop, and uninterrupted audio is capped at 60 s per chunk. "
+                    + "If the model cannot load or fails, only boundary detection falls back to DSP with the DSP detection settings. "
+                    + "Other Evidence sources and standalone modes are unchanged. Changes take effect next session."
             )
         case .dsp:
             switch settings.chunkSplitterMode {

@@ -595,6 +595,18 @@ export function makeRecorderHarness({
     primingComplete: effectiveVADSource === 'silero' || effectiveVADSource === 'adaptive'
       || gate.snapshot.floorDb === null,
     sessionConfig: null,
+    // Continuous Adaptive coverage (plan 2026-12-18). Requested Adaptive only, including fallback
+    // to DSP. One contiguous pending interval [continuousNextUnsent, sessionElapsedSamples) is
+    // delivered in source order; no accumulator, shedding, trim or filtering runs on this path.
+    continuousCoverageEnabled: requestedVADSource === 'adaptive',
+    continuousNextUnsent: 0,
+    continuousCutArmed: false,
+    continuousCutSample: null,
+    continuousCutKind: null,
+    // Speech of the armed utterance, saved at arming. Valid only while continuousCutArmed is set.
+    continuousCutSpeechSamples: 0,
+    continuousCandidateStart: null,
+    continuousUtteranceOpen: false,
 
     emitEvent(event) {
       if (typeof onEvent === 'function') onEvent(event);
@@ -688,6 +700,211 @@ export function makeRecorderHarness({
       return spans;
     },
 
+    // Emits [startSample, endSample) as contiguous chunks capped at MAX_DISK_RECOVERY_CHUNK_SAMPLES
+    // and advances the continuous cursor. Empty or backwards ranges emit nothing.
+    continuousEmitRange(startSample, endSample, reason, { stop = false, speechMs = 0 } = {}) {
+      if (endSample <= startSample) return;
+      let cursor = startSample;
+      while (cursor < endSample) {
+        const samples = Math.min(MAX_DISK_RECOVERY_CHUNK_SAMPLES, endSample - cursor);
+        const chunkId = this.nextChunkId;
+        this.nextChunkId += 1;
+        this.recordEmission({
+          t: 'ev',
+          k: 'emit',
+          id: chunkId,
+          n: samples,
+          r: reason,
+          sm: speechMs,
+          tm: samples / 16,
+          s0: cursor / 16,
+          s1: (cursor + samples) / 16,
+          sourceStartSample: cursor,
+          sourceEndSample: cursor + samples,
+          ...(stop ? { es: 'stop' } : {}),
+        }, [{ startSample: cursor, endSample: cursor + samples }]);
+        cursor += samples;
+      }
+      this.continuousNextUnsent = endSample;
+    },
+
+    // Start of the trailing silence run, clamped to the pending interval. The armed cut is recorded
+    // here at finalize, so confirmation can only move the boundary later, never into the pause.
+    continuousPauseStart() {
+      const next = this.continuousNextUnsent;
+      return Math.min(
+        Math.max(next, this.sessionElapsedSamples - this.contiguousTrailingSilenceSamples),
+        this.sessionElapsedSamples,
+      );
+    },
+
+    // Finalize (or a pause, endpoint machine off) arms a cut once per open utterance and never sends.
+    // Minima gate only the arming: below them the utterance merges into the next one. Per-utterance
+    // counts reset either way. An earlier armed pause is kept, since it still bounds the next onset.
+    continuousArmCut(kind, previousState) {
+      if (kind === 'endpoint') {
+        this.postFinalizeSoftLatchSuppressionSamplesRemaining = POST_FINALIZE_SOFT_LATCH_SUPPRESSION_SAMPLES;
+      }
+      if (!this.continuousUtteranceOpen) return;
+      this.continuousUtteranceOpen = false;
+      const pendingSamples = this.sessionElapsedSamples - this.continuousNextUnsent;
+      const eligible = pendingSamples >= this.minChunkSamples
+        && this.speechSamples >= this.minSpeechSamples;
+      if (eligible) {
+        if (!this.continuousCutArmed) {
+          this.continuousCutArmed = true;
+          this.continuousCutKind = kind;
+          this.continuousCutSample = this.continuousPauseStart();
+          this.continuousCutSpeechSamples = this.speechSamples;
+        }
+      } else {
+        this.emitEvent({
+          t: 'ev',
+          k: 'outcome',
+          n: pendingSamples,
+          r: 'below_minimums_merged',
+          sm: this.speechSamples / 16,
+          tm: pendingSamples / 16,
+          es: previousState,
+        });
+      }
+      this.speechSamples = 0;
+      this.silenceSamples = 0;
+    },
+
+    // The first idle→onsetPending frame is the candidate start. Later confirmation uses it for pre-roll.
+    continuousBeginCandidate(frameStartSamples) {
+      this.continuousCandidateStart = frameStartSamples;
+    },
+
+    // A false start drops only the candidate. The armed cut survives for the next confirmed onset.
+    continuousRejectCandidate() {
+      this.continuousCandidateStart = null;
+    },
+
+    continuousClearCut() {
+      this.continuousCutArmed = false;
+      this.continuousCutKind = null;
+      this.continuousCutSample = null;
+    },
+
+    // A confirmed onset sends the armed prefix through the pause. The cut is
+    // max(armed pause, candidateStart - preRoll, unsent cursor): the new side keeps its pre-roll and
+    // the onset frame stays buffered. A prefix below the minimum merges instead of cutting. Direct
+    // confirmation with no candidate uses the current frame start.
+    continuousConfirmStart(frameStartSamples, frameSamples) {
+      const candidateStart = this.continuousCandidateStart ?? frameStartSamples;
+      this.continuousCandidateStart = null;
+      this.continuousUtteranceOpen = true;
+      if (!this.continuousCutArmed) return;
+      const armed = this.continuousCutSample;
+      const armedSpeechSamples = this.continuousCutSpeechSamples;
+      this.continuousClearCut();
+      const next = this.continuousNextUnsent;
+      const boundary = Math.max(
+        armed,
+        candidateStart - this.vadSilenceFilteringPreRollSamples,
+        next,
+      );
+      // speechSamples already counts every resumed speech frame, the onset included, and stays with the
+      // new utterance. A merged prefix adds its armed speech so the joined utterance meets the minimum.
+      if (boundary - next < this.minChunkSamples) {
+        this.speechSamples += armedSpeechSamples;
+        return;
+      }
+      this.continuousEmitRange(next, boundary, 'endpoint', {
+        speechMs: armedSpeechSamples / 16,
+      });
+    },
+
+    // Bounds pending PCM at the cap. Every forced cut is exactly MAX_DISK_RECOVERY_CHUNK_SAMPLES.
+    // An armed pause is never a cut point here; only a confirmed onset cuts there.
+    continuousApplyCap() {
+      if (this.continuousCandidateStart !== null
+        && this.continuousCandidateStart < this.continuousNextUnsent) {
+        this.continuousRejectCandidate();
+      }
+      while (this.sessionElapsedSamples - this.continuousNextUnsent >= MAX_DISK_RECOVERY_CHUNK_SAMPLES) {
+        const next = this.continuousNextUnsent;
+        this.continuousEmitRange(next, next + MAX_DISK_RECOVERY_CHUNK_SAMPLES, 'forced_cap', {
+          speechMs: this.speechSamples / 16,
+        });
+        // A forced cap clears the cut marker unconditionally, as Swift does, so no stale pause survives.
+        this.continuousClearCut();
+        if (this.continuousCandidateStart !== null
+          && this.continuousCandidateStart < this.continuousNextUnsent) {
+          this.continuousRejectCandidate();
+        }
+      }
+    },
+
+    continuousAdvance({ decision, previousState, frameStartSamples, frameSamples, output }) {
+      if (this.endpointMachineEnabled) {
+        if (previousState === 'idle' && this.endpoint.state === 'onsetPending') {
+          this.continuousBeginCandidate(frameStartSamples);
+        } else if (previousState === 'onsetPending' && this.endpoint.state === 'idle'
+          && decision.type !== 'startUtterance') {
+          this.continuousRejectCandidate();
+        }
+        if (decision.type === 'startUtterance') {
+          this.continuousConfirmStart(frameStartSamples, frameSamples);
+        } else if (decision.type === 'finalizeUtterance') {
+          this.continuousArmCut(decision.kind, previousState);
+        }
+      } else if (output.isSpeech) {
+        // Endpoint machine off: the first resumed speech frame is the onset.
+        this.silenceSamples = 0;
+        if (!this.continuousUtteranceOpen) {
+          this.continuousConfirmStart(frameStartSamples, frameSamples);
+        }
+      } else {
+        this.silenceSamples += frameSamples;
+        if (this.continuousUtteranceOpen && this.silenceSamples >= this.silenceThresholdSamples) {
+          this.continuousArmCut('pause', this.endpoint.state);
+        }
+      }
+      this.continuousApplyCap();
+    },
+
+    // Stop drains the cursor to the writable end. WAV stops only count what is on disk.
+    continuousFlush() {
+      const decisionTimeEndpointState = this.endpoint.state;
+      if (this.endpointMachineEnabled) this.endpoint.forceFinalize('stop');
+      this.resetUtteranceLevelReference();
+      const startSample = this.continuousNextUnsent;
+      const writableEnd = this.diskRecoveryEnabled
+        ? Math.min(this.sessionElapsedSamples, this.diskWrittenSampleCount)
+        : this.sessionElapsedSamples;
+      const pendingSamples = Math.max(0, writableEnd - startSample);
+      this.emitEvent({
+        t: 'ev',
+        k: 'stop_flush',
+        n: pendingSamples,
+        r: pendingSamples === 0 ? 'empty' : 'flush',
+        tm: pendingSamples / 16,
+        ...(pendingSamples > 0 ? {
+          s0: startSample / 16,
+          s1: writableEnd / 16,
+          sourceStartSample: startSample,
+          sourceEndSample: writableEnd,
+        } : {}),
+        timestampMs: this.sessionElapsedSamples / 16,
+        es: decisionTimeEndpointState,
+      });
+      this.lastStopTailDecision = { action: 'passthrough', trimmedSamples: 0, suppressedSamples: 0 };
+      // WAV stops report what they recover from disk; without disk the stop is a plain flush.
+      this.continuousEmitRange(
+        startSample,
+        writableEnd,
+        this.diskRecoveryEnabled ? 'disk_remainder' : 'flush',
+        { stop: true },
+      );
+      this.continuousClearCut();
+      this.continuousCandidateStart = null;
+      this.continuousUtteranceOpen = false;
+      this.silenceSamples = 0;
+    },
+
     clearDiskFlushAccumulator() {
       this.accumulatorSamples = 0;
       this.accumulatorSourceSpans.length = 0;
@@ -731,6 +948,8 @@ export function makeRecorderHarness({
       this.previousProcessedFrameDb = null;
       this.quietLatchRisingEdgeAtSessionSamples = null;
       this.quietLatchRisingEdgeSeen = false;
+      // Route change invalidates onset candidates only; PCM, the cursor and the armed pause are untouched.
+      this.continuousCandidateStart = null;
     },
 
     resetUtteranceLevelReference() {
@@ -1898,7 +2117,7 @@ export function makeRecorderHarness({
         } else {
           decisionSilenceSamples = this.endpoint.accumulatedSilenceSamples;
         }
-        if (frameWasInRetainedGap) {
+        if (frameWasInRetainedGap && !this.continuousCoverageEnabled) {
           this.appendRetainedGap(
             frameSamples,
             frameStartSamples,
@@ -1929,14 +2148,15 @@ export function makeRecorderHarness({
           );
         }
 
-        const synthesizedStartNow = completedPrimingNow
+        const synthesizedStartNow = !this.continuousCoverageEnabled
+          && completedPrimingNow
           && this.accumulatorSamples === 0
           && (this.endpoint.state !== 'idle' || decision.type === 'finalizeUtterance');
         if (synthesizedStartNow) {
           this.seedChunkFromPreRoll(frameSamples, output,
             latchedContinuingOnset && !output.isLoudRegime);
         }
-        if (decision.type === 'startUtterance' && this.primingComplete) {
+        if (!this.continuousCoverageEnabled && decision.type === 'startUtterance' && this.primingComplete) {
           this.utteranceQuietestStrongDb = null;
           if (slowOnsetTriggered) {
             this.speechSamples += Math.round(this.slowOnsetEvidenceMs * 16);
@@ -1962,7 +2182,7 @@ export function makeRecorderHarness({
           this.lastLatchDynamicsWitnessTime = null;
           this.resetQuietLatchWindow();
           this.silenceSamples = 0;
-        } else if (this.primingComplete && (decision.type === 'continueUtterance'
+        } else if (!this.continuousCoverageEnabled && this.primingComplete && (decision.type === 'continueUtterance'
           || decision.type === 'finalizeUtterance')) {
           if (!synthesizedStartNow) {
             this.accumulatorSamples += frameSamples;
@@ -1976,6 +2196,18 @@ export function makeRecorderHarness({
           this.utteranceQuietestStrongDb = Math.min(
             this.utteranceQuietestStrongDb ?? frameDb,
             frameDb,
+          );
+        }
+      } else if (this.continuousCoverageEnabled) {
+        // Continuous coverage keeps floor tracking on the endpoint-off path; PCM goes to the cursor.
+        if (this.effectiveVADSource !== 'silero') {
+          this.gate.updateFloorTracking(
+            frameDb,
+            frameDuration,
+            !this.continuousUtteranceOpen,
+            false,
+            this.quietRiseCapAppliesToAmbiguous,
+            this.quietRiseCapWitnessDb,
           );
         }
       } else {
@@ -2034,6 +2266,9 @@ export function makeRecorderHarness({
         }
       }
 
+      if (this.continuousCoverageEnabled) {
+        this.continuousAdvance({ decision, previousState, frameStartSamples, frameSamples, output });
+      }
       const frameRecord = this.recordFrame(
         output,
         previousState,
@@ -2113,7 +2348,7 @@ export function makeRecorderHarness({
         });
       }
 
-      if (decision.type === 'finalizeUtterance') {
+      if (decision.type === 'finalizeUtterance' && !this.continuousCoverageEnabled) {
         if (decision.kind === 'endpoint') {
           this.postFinalizeSoftLatchSuppressionSamplesRemaining = POST_FINALIZE_SOFT_LATCH_SUPPRESSION_SAMPLES;
         }
@@ -2489,6 +2724,10 @@ export function makeRecorderHarness({
     },
 
     flush() {
+      if (this.continuousCoverageEnabled) {
+        this.continuousFlush();
+        return { type: 'none' };
+      }
       this.previousProcessedFrameDb = null;
       this.quietLatchRisingEdgeAtSessionSamples = null;
       this.quietLatchRisingEdgeSeen = false;

@@ -594,6 +594,8 @@ The endpoint-machine defaults are:
 | `streamVadMinSpeechMs` | `300 ms` | Minimum detected speech in an emitted chunk or stop flush |
 | `streamVadMinChunkMs` | `300 ms` | Minimum total audio in an emitted chunk |
 
+On the Adaptive **Evidence source** path selected before session start (continuous-buffer streams excluded), the client delivers every converted sample exactly once in source order: silence is retained and sent regardless of trim or filtering settings, and no shedding, protected-span reconstruction, or stop trim removes audio. A detected pause cut is deferred rather than emitted immediately: it is flushed through the pause when the next speech onset is confirmed or at stop. False starts keep the armed cut, below-minimum utterances are merged, and minima never veto stop or the cap. Uninterrupted speech or silence is bounded at `maximumDiskRecoveryChunkSamples` (60 s, 960,000 samples); a due natural cut within the cap is preferred, otherwise the cut is forced at the cap and overflow is retained exactly. If the model cannot load or fails, only boundary detection falls back to DSP with the DSP detection settings; delivery is unchanged. The DSP **Detection** mode, standalone Silero, DSP, and unified modes keep their existing chunking behavior. No server or protocol change is required.
+
 The chunking semantics described here do not change the wire format or protocol.
 
 The app's Streaming settings also include **VAD silence filtering** (default off)

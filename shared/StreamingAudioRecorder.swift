@@ -317,6 +317,10 @@ private final class VADContext: @unchecked Sendable {
     private var retainedGapSourceSpans: [SourceSampleSpan] = []
     private var emittedSourceSpans: [SourceSampleSpan] = []
     private var discardedSourceSpans: [SourceSampleSpan] = []
+    /// Adaptive continuous coverage: set when buffered audio cannot be read back from the spill. It latches
+    /// live hand-off for the session, so newer audio is never sent ahead of older audio that only the WAV
+    /// can deliver. Stop fails only when no WAV can recover it. Guarded by the VAD lock like the other state.
+    private(set) var continuousSpillLost = false
     private var sourcePositionWatermark = 0
     // This gap buffer stays near maxNoiseSamples (~6 s / 384 KB float32);
     // filtered gaps compact to pre-roll plus speech-evident spans at transfer.
@@ -384,6 +388,17 @@ private final class VADContext: @unchecked Sendable {
     private var idleGapStrongThresholdDbAtPeak: Double?
     private var idleGapContinuationThresholdDbAtPeak: Double?
     private var idleGapEvidenceAboveFloor5Samples = 0
+    // Adaptive continuous coverage (set by `configureContinuousCoverage` in `start`). When on, every
+    // converted sample joins the contiguous accumulator once and legacy retained-gap storage is bypassed.
+    private(set) var continuousCoverageEnabled = false
+    // Armed pause cut in session samples: the next confirmed onset sends the prefix up to it.
+    private var pendingCutSamples: Int?
+    // Speech of the armed utterance, saved at arming. Valid only while pendingCutSamples is set.
+    private var pendingCutSpeechSamples = 0
+    // First idle->onsetPending frame start in session samples. Cleared on rejection, confirmation and route change.
+    private var onsetPendingStartSample: Int?
+    // True from the first speech frame until the utterance arms its cut, so each utterance arms once.
+    private var continuousUtteranceOpen = false
 
     init(
         gateConfig: VADGateConfig,
@@ -467,6 +482,7 @@ private final class VADContext: @unchecked Sendable {
         retainedGapSourceSpans.removeAll(keepingCapacity: true)
         emittedSourceSpans.removeAll(keepingCapacity: true)
         discardedSourceSpans.removeAll(keepingCapacity: true)
+        continuousSpillLost = false
         sourcePositionWatermark = 0
         chunkStartSessionSamples = nil
         chunkEndSessionSamples = nil
@@ -500,6 +516,7 @@ private final class VADContext: @unchecked Sendable {
         config["loudFlatStreakMs"] = loudFlatStreakMs
         config["loudFlatTerminatorActive"] = loudFlatTerminatorActive
         config["accumulatorSpillSamples"] = accumulatorSpillSamples
+        config["continuousCapMs"] = Double(maximumDiskRecoveryChunkSamples) / 16.0
         config["maxChunkMs"] = 0
         config["splitSearchWindowMs"] = 0
         config["minSilenceAtSplitMs"] = 0
@@ -560,6 +577,11 @@ private final class VADContext: @unchecked Sendable {
         contiguousTrailingSilenceSamples = 0
         contiguousTrailingSilenceMinimumDb = nil
         contiguousTrailingSilencePeakAboveFloorDb = nil
+        // Continuous coverage invalidates onset candidates only; PCM, cursor and pending cut stay.
+        if continuousCoverageEnabled {
+            adaptiveCandidateStartSample = nil
+            onsetPendingStartSample = nil
+        }
     }
 
     func frameState(emissionSummary: EmissionSummary?) -> ChunkSplitterFrameState {
@@ -647,6 +669,13 @@ private final class VADContext: @unchecked Sendable {
         ]
     }
 
+    /// Session policy, chosen once in `start` before `prepareForSession()`.
+    func configureContinuousCoverage(enabled: Bool) {
+        os_unfair_lock_lock(&unfairLock)
+        defer { os_unfair_lock_unlock(&unfairLock) }
+        continuousCoverageEnabled = enabled
+    }
+
     func prepareForSession() {
         os_unfair_lock_lock(&unfairLock)
         defer { os_unfair_lock_unlock(&unfairLock) }
@@ -656,6 +685,9 @@ private final class VADContext: @unchecked Sendable {
         didSileroFallback = false
         sileroEvidenceProcessor.reset()
         resetAdaptiveDetector()
+        pendingCutSamples = nil
+        onsetPendingStartSample = nil
+        continuousUtteranceOpen = false
         guard usesClassifierSource else { return }
 
         let classifier = SileroVADClassifier()
@@ -1265,7 +1297,8 @@ private final class VADContext: @unchecked Sendable {
             }
         }
 
-        let frameIsInPendingGap = endpointMachineEnabled
+        let frameIsInPendingGap = !continuousCoverageEnabled
+            && endpointMachineEnabled
             && (previousEndpointState == .idle || previousEndpointState == .onsetPending)
         if frameIsInPendingGap {
             appendRetainedGapFrame(
@@ -1299,6 +1332,9 @@ private final class VADContext: @unchecked Sendable {
             speechSamples += frameLength
             contiguousTrailingSilenceSamples = 0
             contiguousTrailingSilenceMinimumDb = nil
+            if continuousCoverageEnabled {
+                continuousUtteranceOpen = true
+            }
         }
 
         var decision: StreamingEndpointDecision = .none
@@ -1501,16 +1537,55 @@ private final class VADContext: @unchecked Sendable {
         } else if previousEndpointState == .onsetPending && endpoint.state == .idle {
             resetUtteranceLevelReference()
         }
+        // Adaptive continuous coverage: a confirmed onset sends the armed prefix; the onset stays buffered.
+        var continuousEmission: VADEmission?
+        if continuousCoverageEnabled {
+            if endpointMachineEnabled {
+                // The first idle->onsetPending frame starts the candidate. A rejection releases the
+                // candidate only; an armed cut is never touched here.
+                if previousEndpointState == .idle, endpoint.state == .onsetPending {
+                    onsetPendingStartSample = frameStartSamples
+                } else if previousEndpointState == .onsetPending, endpoint.state == .idle {
+                    onsetPendingStartSample = nil
+                    adaptiveCandidateStartSample = nil
+                }
+            }
+            let isOnset: Bool
+            let candidateStart: Int
+            if endpointMachineEnabled {
+                if case .startUtterance = decision {
+                    isOnset = true
+                } else {
+                    isOnset = false
+                }
+                // A resumed onset starts at its tracked onsetPending frame; a direct onset at this frame.
+                let trackedStart = previousEndpointState == .onsetPending ? onsetPendingStartSample : nil
+                candidateStart = trackedStart ?? frameStartSamples
+            } else {
+                // Legacy clock: the first resumed speech frame is the onset.
+                isOnset = output.isSpeech
+                candidateStart = frameStartSamples
+            }
+            if isOnset {
+                onsetPendingStartSample = nil
+            }
+            if isOnset, pendingCutSamples != nil {
+                continuousEmission = splitContinuousAtOnset(candidateStartSample: candidateStart)
+            }
+        }
         if endpointMachineEnabled {
             if case .startUtterance = decision {
-                moveRetainedGapToAccumulator()
+                if !continuousCoverageEnabled {
+                    moveRetainedGapToAccumulator()
+                    finishIdleGapRun()
+                }
                 accumulatorContainsUtteranceSamples = true
-                finishIdleGapRun()
                 telemetrySink?.event(VADTelemetryEvent(
                     kind: .startUtterance,
                     samples: accumulatorSampleCount
                 ))
-            } else if gateOutput != nil,
+            } else if !continuousCoverageEnabled,
+                      gateOutput != nil,
                       previousEndpointState == .idle,
                       endpoint.state == .idle {
                 trackIdleGapFrame(
@@ -1536,7 +1611,9 @@ private final class VADContext: @unchecked Sendable {
             }
             utteranceQuietestStrongDb = nil
             sawReanchorDuringUtterance = false
-            if accumulatorSampleCount < minChunkSamples || speechSamples < minSpeechSamples {
+            if continuousCoverageEnabled {
+                armContinuousCut(reason: kind.rawValue, previousEndpointState: previousEndpointState.rawValue)
+            } else if accumulatorSampleCount < minChunkSamples || speechSamples < minSpeechSamples {
                 telemetrySink?.event(VADTelemetryEvent(
                     kind: .outcome,
                     samples: accumulatorSampleCount,
@@ -1573,7 +1650,8 @@ private final class VADContext: @unchecked Sendable {
             && !accumulatorContainsUtteranceSamples
             ? max(maxNoiseSamples, vadSilenceFilteringPreRollSamples)
             : maxNoiseSamples
-        if endpointMachineEnabled,
+        if !continuousCoverageEnabled,
+           endpointMachineEnabled,
            (endpoint.state == .idle || endpoint.state == .onsetPending),
            retainedGapBuffer.count > retainedGapLimit {
             if vadSilenceFilteringEnabled,
@@ -1592,7 +1670,8 @@ private final class VADContext: @unchecked Sendable {
             } else {
                 moveRetainedGapToAccumulator()
             }
-        } else if !endpointMachineEnabled,
+        } else if !continuousCoverageEnabled,
+                  !endpointMachineEnabled,
                   endpoint.state == .idle,
                   accumulatorSampleCount > maxNoiseSamples,
                   speechSamples < minimumVoiceEvidenceToRetainSamples,
@@ -1634,7 +1713,10 @@ private final class VADContext: @unchecked Sendable {
                 ])
             }
         }
-        return nil
+        if continuousCoverageEnabled, continuousEmission == nil {
+            continuousEmission = enforceContinuousCap()
+        }
+        return continuousEmission
     }
 
     private var accumulatorSampleCount: Int {
@@ -2214,6 +2296,15 @@ private final class VADContext: @unchecked Sendable {
         }
     }
 
+    /// Adaptive continuous coverage: true when converted audio is missing from the WAV, so disk recovery
+    /// cannot deliver the tail. Stop must not report success then. Always false outside continuous coverage.
+    func continuousWrittenShortfall(writtenSampleCount: Int) -> Bool {
+        os_unfair_lock_lock(&unfairLock)
+        defer { os_unfair_lock_unlock(&unfairLock) }
+        guard continuousCoverageEnabled else { return false }
+        return min(max(0, writtenSampleCount), sessionElapsedSamples) < sessionElapsedSamples
+    }
+
     func diskRecoverySpans(writtenSampleCount: Int) -> [SourceSampleSpan] {
         os_unfair_lock_lock(&unfairLock)
         defer { os_unfair_lock_unlock(&unfairLock) }
@@ -2222,6 +2313,29 @@ private final class VADContext: @unchecked Sendable {
         guard writtenEndSample > 0 else { return [] }
         let watermark = min(sourcePositionWatermark, writtenEndSample)
         let emittedSpans = emittedSourceSpans.filter { $0.startSample < writtenEndSample }
+        if continuousCoverageEnabled {
+            // Continuous coverage: the unsent audio is the contiguous interval from the watermark through
+            // the written end, with no trimming or filtering. Spill-failure drops are recorded as discards
+            // and recovered from disk too. Chunks already sent are subtracted, so nothing is sent twice.
+            var continuousCandidates = discardedSourceSpans.compactMap { span -> SourceSampleSpan? in
+                let startSample = max(0, span.startSample)
+                let endSample = min(writtenEndSample, span.endSample)
+                guard endSample > startSample else { return nil }
+                return SourceSampleSpan(startSample: startSample, endSample: endSample)
+            }
+            if watermark < writtenEndSample {
+                continuousCandidates.append(SourceSampleSpan(startSample: watermark, endSample: writtenEndSample))
+            }
+            var continuousSpans: [SourceSampleSpan] = []
+            for candidate in normalizedSourceSpans(continuousCandidates) {
+                continuousSpans.append(contentsOf: uncoveredSourceSpans(
+                    from: candidate.startSample,
+                    to: candidate.endSample,
+                    coveredBy: emittedSpans
+                ))
+            }
+            return normalizedSourceSpans(continuousSpans)
+        }
         let discardedSpans = discardedSourceSpans.compactMap { span -> SourceSampleSpan? in
             let startSample = max(0, span.startSample)
             let endSample = min(writtenEndSample, span.endSample)
@@ -2397,6 +2511,202 @@ private final class VADContext: @unchecked Sendable {
         )
     }
 
+    /// Adaptive continuous coverage: a finalized utterance arms a cut at the start of its trailing
+    /// silence instead of sending. Each open utterance arms once. Below the minimums the cut stays
+    /// unarmed, so the utterance merges into the next one. Per-utterance counts reset either way.
+    private func armContinuousCut(reason: String, previousEndpointState: String) {
+        guard continuousUtteranceOpen else { return }
+        continuousUtteranceOpen = false
+        let bufferedSamples = accumulatorSampleCount
+        let utteranceSpeechSamples = speechSamples
+        let eligible = bufferedSamples >= minChunkSamples && utteranceSpeechSamples >= minSpeechSamples
+        let cursor = chunkStartSessionSamples ?? sessionElapsedSamples
+        let pauseStart = min(
+            max(cursor, sessionElapsedSamples - contiguousTrailingSilenceSamples),
+            sessionElapsedSamples
+        )
+        speechSamples = 0
+        silenceSamples = 0
+        endpoint.reset()
+        loudFlatStreakMs = 0
+        loudFlatStreakStartSeconds = nil
+        loudFlatTerminatorActive = false
+        guard eligible else {
+            telemetrySink?.event(VADTelemetryEvent(
+                kind: .outcome,
+                samples: bufferedSamples,
+                reason: "below_minimums_merged",
+                speechMs: Double(utteranceSpeechSamples) / 16.0,
+                totalMs: Double(bufferedSamples) / 16.0,
+                endpointState: previousEndpointState
+            ))
+            FileLogger.shared.debug(.audio, "Chunk splitter: \(reason) below minimum; merged into next utterance")
+            return
+        }
+        pendingCutSamples = pauseStart
+        pendingCutSpeechSamples = utteranceSpeechSamples
+        FileLogger.shared.debug(.audio, "Chunk splitter: \(reason) → cut armed", payload: [
+            "pauseStartSample": pauseStart,
+            "bufferedSamples": bufferedSamples
+        ])
+    }
+
+    /// Adaptive continuous coverage: a confirmed onset sends the armed prefix through the pause. The cut
+    /// is `max(pauseStart, candidateStart - preRoll, unsent cursor)`, so the new side keeps its pre-roll
+    /// and the onset frame stays buffered. A prefix below the minimum merges instead of cutting.
+    private func splitContinuousAtOnset(candidateStartSample: Int) -> VADEmission? {
+        guard let armed = pendingCutSamples, let startSample = chunkStartSessionSamples else { return nil }
+        let armedSpeechSamples = pendingCutSpeechSamples
+        let boundary = max(armed, candidateStartSample - vadSilenceFilteringPreRollSamples, startSample)
+        let requestedSamples = boundary - startSample
+        pendingCutSamples = nil
+        // speechSamples already counts every resumed speech frame, the onset included, and stays with the
+        // new utterance. A merged prefix adds its armed speech so the joined utterance meets the minimum.
+        guard requestedSamples >= minChunkSamples else {
+            speechSamples += armedSpeechSamples
+            return nil
+        }
+        return emitContinuousPrefix(
+            requestedSamples: requestedSamples,
+            reason: "endpoint",
+            silenceMs: Double(boundary - armed) / 16.0,
+            speechMs: Double(armedSpeechSamples) / 16.0,
+            endpointState: endpoint.state.rawValue
+        )
+    }
+
+    /// Adaptive continuous coverage: returns the next cap that is still due after `process`, one emission
+    /// per call. `nil` means nothing more is due. Each emitted prefix shrinks the buffer, so a caller
+    /// loop terminates.
+    func drainContinuousCap() -> VADEmission? {
+        os_unfair_lock_lock(&unfairLock)
+        defer { os_unfair_lock_unlock(&unfairLock) }
+        guard continuousCoverageEnabled else { return nil }
+        return enforceContinuousCap()
+    }
+
+    /// Adaptive continuous coverage: bounds the buffered suffix at the cap. An armed pause is not a
+    /// confirmed cut, so the cap never splits at it: exactly the cap is sent ("forced_cap"), and the
+    /// stale cut marker is cleared. The endpoint and detector history are preserved.
+    private func enforceContinuousCap() -> VADEmission? {
+        let cap = maximumDiskRecoveryChunkSamples
+        guard accumulatorSampleCount >= cap, chunkStartSessionSamples != nil else { return nil }
+        pendingCutSamples = nil
+        let speechMs = Double(speechSamples) / 16.0
+        if !continuousSpillLost {
+            // Latched sessions release the buffer without a send, so no cap split is logged for them.
+            FileLogger.shared.warn(.audio, "Chunk splitter cap split at the buffer limit", payload: [
+                "bufferedSamples": accumulatorSampleCount,
+                "maximumSamples": cap
+            ])
+        }
+        return emitContinuousPrefix(
+            requestedSamples: cap,
+            reason: "forced_cap",
+            silenceMs: 0,
+            speechMs: speechMs,
+            endpointState: endpoint.state.rawValue
+        )
+    }
+
+    /// Sends the leading `requestedSamples` of the contiguous accumulator as one chunk. The suffix stays
+    /// buffered in source order. Endpoint, detector and utterance state are untouched, so a confirmed
+    /// onset survives the send. Chunk IDs, spans, watermark and summaries move only on a real send.
+    private func emitContinuousPrefix(
+        requestedSamples: Int,
+        reason: String,
+        silenceMs: Double,
+        speechMs: Double,
+        endpointState: String
+    ) -> VADEmission? {
+        if continuousSpillLost {
+            // Latched: older audio is unsent and only the WAV can deliver it, so nothing newer is handed off
+            // ahead of it. The buffered copy is released; the unsent interval still covers it on disk.
+            clearAccumulator()
+            chunkStartSessionSamples = nil
+            return nil
+        }
+        let bufferedCount = accumulatorSampleCount
+        let snapshot = assembledAccumulator()
+        guard snapshot.count == bufferedCount else {
+            // Unreadable spill is dropped once, never retried: a retry would repeat on every frame while
+            // the cap is exceeded. Nothing is handed off; the span is recorded as discarded and the session
+            // latches live hand-off off, so later audio cannot reach the consumer before this span. WAV stop
+            // recovers it from disk. It is never reported as delivered. Storage is released here.
+            recordDiscard(
+                samples: bufferedCount,
+                reason: "restore_failed",
+                sourceStartSample: chunkStartSessionSamples,
+                sourceEndSample: chunkStartSessionSamples.map { $0 + bufferedCount },
+                sourceSpans: accumulatorSourceSpans
+            )
+            continuousSpillLost = true
+            FileLogger.shared.error(.audio, "Chunk splitter spill unreadable; buffered audio dropped",
+                                    payload: ["bufferedSamples": bufferedCount])
+            clearAccumulator()
+            chunkStartSessionSamples = nil
+            return nil
+        }
+        let count = min(requestedSamples, snapshot.count)
+        guard count > 0, let startSample = chunkStartSessionSamples else { return nil }
+        let suffixCount = snapshot.count - count
+        let suffixStart = startSample + count
+        var prefixSpans = accumulatorSourceSpans
+        let suffixSpans = suffixCount > 0
+            ? removeTrailingSourceSamples(suffixCount, from: &prefixSpans)
+            : []
+        let prefix = Array(snapshot.prefix(count))
+        let suffix = Array(snapshot.suffix(suffixCount))
+        let id = chunkId
+        for span in prefixSpans {
+            insertSourceSpan(span, to: &emittedSourceSpans)
+            sourcePositionWatermark = max(sourcePositionWatermark, span.endSample)
+        }
+        let totalMs = Double(count) / 16.0
+        chunkId &+= 1
+        pendingEmissionSummary = EmissionSummary(
+            chunkId: id,
+            reason: reason,
+            silenceMs: silenceMs,
+            totalMs: totalMs,
+            speechMs: speechMs
+        )
+        let keptChunkEnd = chunkEndSessionSamples
+        let keptPeak = accumulatorPeakAboveFloorDb
+        let keptHasSpeech = accumulatorHasSpeechEvidence
+        let keptContainsUtterance = accumulatorContainsUtteranceSamples
+        clearAccumulator()
+        if suffixCount > 0 {
+            appendAccumulator(suffix, sourceStartSample: suffixStart, sourceSpans: suffixSpans)
+            chunkStartSessionSamples = suffixStart
+            chunkEndSessionSamples = keptChunkEnd
+            accumulatorPeakAboveFloorDb = keptPeak
+            accumulatorHasSpeechEvidence = keptHasSpeech
+            accumulatorContainsUtteranceSamples = keptContainsUtterance
+        } else {
+            chunkStartSessionSamples = nil
+        }
+        telemetrySink?.event(VADTelemetryEvent(
+            kind: .emit,
+            chunkId: id,
+            samples: count,
+            reason: reason,
+            speechMs: speechMs,
+            totalMs: totalMs,
+            startMs: Double(startSample) / 16.0,
+            endMs: Double(suffixStart) / 16.0,
+            sourceStartSample: startSample,
+            sourceEndSample: suffixStart,
+            endpointState: endpointState,
+            metadata: [
+                "maximumSamples": Double(maximumDiskRecoveryChunkSamples),
+                "bufferedSamples": Double(bufferedCount),
+                "silenceMs": silenceMs
+            ]
+        ))
+        return VADEmission(chunkId: id, samples: prefix, trimmedTrailingSilenceSamples: 0)
+    }
+
     private func resetAfterEmission() {
         contiguousTrailingSilenceSamples = 0
         contiguousTrailingSilenceMinimumDb = nil
@@ -2424,6 +2734,7 @@ private final class VADContext: @unchecked Sendable {
         loudFlatStreakMs = 0
         loudFlatStreakStartSeconds = nil
         loudFlatTerminatorActive = false
+        pendingCutSamples = nil
         let decisionTimeEndpointState = endpoint.state.rawValue
         let stopTailSnapshot = StopTailSnapshot(
             hasPendingSpeechEvidence: speechSamples > 0 || retainedGapHasSpeechEvidence
@@ -2447,7 +2758,8 @@ private final class VADContext: @unchecked Sendable {
         let flushReason: String
         if accumulatorSampleCount == 0 {
             flushReason = primingComplete ? "empty" : "priming_window"
-        } else if sampleCount < 250 * 16 {
+        } else if sampleCount < 250 * 16, !continuousCoverageEnabled {
+            // Continuous coverage never drops a sub-250 ms tail, so it is not labelled tail_floor.
             flushReason = "tail_floor"
         } else {
             flushReason = "flush"
@@ -2489,6 +2801,27 @@ private final class VADContext: @unchecked Sendable {
                 emission: nil,
                 stopTailSnapshot: stopTailSnapshot,
                 stopTailMetrics: stopTailMetrics
+            )
+        }
+        if continuousCoverageEnabled {
+            // Continuous coverage keeps the whole unsent suffix: no tail-floor drop, no stop-tail trim or
+            // suppression. WAV stop recovers it from disk, so only storage is released here. Without a WAV
+            // the suffix is emitted as one prefix, even below 250 ms. Storage is released on every path.
+            let suffixEmission = emitAudio && sampleCount > 0
+                ? emitContinuousPrefix(
+                    requestedSamples: sampleCount,
+                    reason: "flush",
+                    silenceMs: stopPhysicalTrailingSilenceMs,
+                    speechMs: trailingSpeechMs,
+                    endpointState: decisionTimeEndpointState
+                )
+                : nil
+            clearAccumulator()
+            resetAfterEmission()
+            return VADFlushResult(
+                emission: suffixEmission,
+                stopTailSnapshot: stopTailSnapshot,
+                stopTailMetrics: StopTailMetrics(action: .passthrough, trimmedSamples: 0, suppressedSamples: 0)
             )
         }
         // The memory path keeps its hallucination guard; disk recovery is not VAD-gated.
@@ -2692,6 +3025,8 @@ private struct StopQueueResult {
     let recoverySpans: [SourceSampleSpan]
     let writtenSampleCount: Int
     let finalizeTelemetryAfterRecovery: Bool
+    /// Adaptive continuous coverage: audio that no recovery path can deliver. Stop reports failure.
+    let continuousIncomplete: Bool
 }
 
 private func adjustDiskRecoverySpansForStop(
@@ -3071,6 +3406,8 @@ actor StreamingAudioRecorder {
         self.onChunk = onChunk
         self.onChunkSplitterState = onChunkSplitterState
         self.telemetryFlushable = telemetry as? VADTelemetryFlushable
+        // Session policy: only requested Adaptive streams without a continuous-buffer consumer.
+        vad.configureContinuousCoverage(enabled: vad.requestedVADSource == .adaptive && onContinuousBuffer == nil)
         vad.prepareForSession()
         vad.setTelemetrySink(telemetry)
 
@@ -3406,21 +3743,25 @@ actor StreamingAudioRecorder {
         // matching the reference client: rms = sqrt(mean((s - mean(s))^2)).
         // VAD processing (locks internally via os_unfair_lock)
         // frameLength = post-conversion (16 kHz) — VAD tunables are in 16 kHz samples
-        let emission = vad.process(frame: drained, frameLength: drained.count)
+        // Each emission takes its own summary before the next due cap is drained, so every emission
+        // reports once, in order. `drainContinuousCap` is nil outside continuous coverage.
+        var nextEmission = vad.process(frame: drained, frameLength: drained.count)
         telemetryFlushable?.flushIfNeeded()
+        repeat {
+            if let stateHandler = stateHandler {
+                let emissionSummary = vad.takePendingEmissionSummary()
+                stateHandler(vad.frameState(emissionSummary: emissionSummary))
+            }
 
-        if let stateHandler = stateHandler {
-            let emissionSummary = vad.takePendingEmissionSummary()
-            stateHandler(vad.frameState(emissionSummary: emissionSummary))
-        }
-
-        // Emit chunk if ready (handler runs synchronously on vadQueue)
-        if let emission = emission {
-            FileLogger.shared.debug(.audio, "Chunk splitter: emission",
-                                    payload: ["chunkId": emission.chunkId,
-                                              "sampleCount": emission.samples.count])
-            handler(emission.chunkId, emission.samples)
-        }
+            // Emit chunk if ready (handler runs synchronously on vadQueue)
+            if let emission = nextEmission {
+                FileLogger.shared.debug(.audio, "Chunk splitter: emission",
+                                        payload: ["chunkId": emission.chunkId,
+                                                  "sampleCount": emission.samples.count])
+                handler(emission.chunkId, emission.samples)
+                nextEmission = vad.drainContinuousCap()
+            }
+        } while nextEmission != nil
     }
 
     // MARK: - Teardown
@@ -3500,16 +3841,22 @@ actor StreamingAudioRecorder {
                         let unadjustedSpans = vad.diskRecoverySpans(
                             writtenSampleCount: writtenSampleCount
                         )
-                        let adjustedRecovery = adjustDiskRecoverySpansForStop(
-                            unadjustedSpans,
-                            snapshot: flushResult.stopTailSnapshot,
-                            enabled: trimStopTail,
-                            suppressSpeechlessRemainder: silenceFilteringEnabled,
-                            writtenSampleCount: writtenSampleCount,
-                            postRollSamples: vad.postRollSamples
-                        )
-                        recoverySpans = adjustedRecovery.spans
-                        stopTailMetrics = adjustedRecovery.metrics
+                        if vad.continuousCoverageEnabled {
+                            // Continuous coverage: the unsent suffix is never trimmed or suppressed, so the
+                            // spans pass through. flush already reported passthrough metrics.
+                            recoverySpans = unadjustedSpans
+                        } else {
+                            let adjustedRecovery = adjustDiskRecoverySpansForStop(
+                                unadjustedSpans,
+                                snapshot: flushResult.stopTailSnapshot,
+                                enabled: trimStopTail,
+                                suppressSpeechlessRemainder: silenceFilteringEnabled,
+                                writtenSampleCount: writtenSampleCount,
+                                postRollSamples: vad.postRollSamples
+                            )
+                            recoverySpans = adjustedRecovery.spans
+                            stopTailMetrics = adjustedRecovery.metrics
+                        }
                         if recoverySpans.isEmpty {
                             FileLogger.shared.info(.audio, "Chunk splitter: disk remainder recovery",
                                                    payload: ["writtenSamples": writtenSampleCount,
@@ -3528,6 +3875,19 @@ actor StreamingAudioRecorder {
                                                  "suppressedSamples": stopTailMetrics.suppressedSamples],
                                        session: sessionID.map { .init(id: $0) })
                 let finalizeTelemetryAfterRecovery = shouldRecoverDisk && !recoverySpans.isEmpty
+                var continuousIncomplete = false
+                if recoverDiskRemainder, vad.continuousCoverageEnabled {
+                    // A spill loss is recoverable from the WAV, so only a no-WAV loss or a short WAV fails.
+                    continuousIncomplete = recoveryWAVURL == nil
+                        ? vad.continuousSpillLost
+                        : vad.continuousWrittenShortfall(writtenSampleCount: writtenSampleCount)
+                    if continuousIncomplete {
+                        FileLogger.shared.error(.audio, "Continuous coverage incomplete at stop",
+                                                payload: ["writtenSamples": writtenSampleCount,
+                                                          "hasWAV": recoveryWAVURL != nil],
+                                                session: sessionID.map { .init(id: $0) })
+                    }
+                }
                 if !finalizeTelemetryAfterRecovery {
                     vad.endTelemetrySession()
                     telemetryFlushable?.flush()
@@ -3559,12 +3919,13 @@ actor StreamingAudioRecorder {
                     memoryEmission: flushResult.emission,
                     recoverySpans: recoverySpans,
                     writtenSampleCount: writtenSampleCount,
-                    finalizeTelemetryAfterRecovery: finalizeTelemetryAfterRecovery
+                    finalizeTelemetryAfterRecovery: finalizeTelemetryAfterRecovery,
+                    continuousIncomplete: continuousIncomplete
                 ))
             }
         }
 
-        var recoveryCompleted = true
+        var recoveryCompleted = !result.continuousIncomplete
         if result.finalizeTelemetryAfterRecovery {
             var recoverySummary = DiskRecoverySummary(sampleCount: 0, chunkCount: 0, completed: true)
             var recoveryFailed = false
