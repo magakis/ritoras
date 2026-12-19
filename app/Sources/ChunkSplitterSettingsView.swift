@@ -273,7 +273,9 @@ struct ChunkSplitterSettingsView: View {
         } header: {
             Text("Basics")
         } footer: {
-            if settings.chunkSplitterVADSource != .dsp {
+            if settings.chunkSplitterVADSource == .test {
+                Text("Test uses a fixed \(VADSource.testPauseMs) ms silence duration. Your saved silence duration is kept and applies to the other sources.")
+            } else if settings.chunkSplitterVADSource != .dsp {
                 Text("Silence duration controls how long the endpoint waits before closing an utterance. 700 ms is the default; 450 ms is the minimum.")
             } else {
                 Text("Sensitivity adjusts voice detection for your environment. Silence duration controls how long the chunk splitter waits in silence before closing the utterance. 700 ms is the default; 450 ms is the minimum.")
@@ -282,21 +284,28 @@ struct ChunkSplitterSettingsView: View {
     }
 
     private var silenceDurationRow: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let isTest = settings.chunkSplitterVADSource == .test
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Silence Duration")
                 Spacer()
-                Text("\(settings.chunkSplitterSilenceMs) ms")
+                Text(isTest ? "\(VADSource.testPauseMs) ms fixed" : "\(settings.chunkSplitterSilenceMs) ms")
                     .foregroundColor(.secondary)
             }
-            Slider(
-                value: Binding(
-                    get: { Double(settings.chunkSplitterSilenceMs) },
-                    set: { settings.chunkSplitterSilenceMs = Int($0) }
-                ),
-                in: 450...5000,
-                step: 50
-            )
+            if isTest {
+                Text("Saved: \(settings.chunkSplitterSilenceMs) ms. It is not changed by Test and returns when another source is selected.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                Slider(
+                    value: Binding(
+                        get: { Double(settings.chunkSplitterSilenceMs) },
+                        set: { settings.chunkSplitterSilenceMs = Int($0) }
+                    ),
+                    in: 450...5000,
+                    step: 50
+                )
+            }
         }
     }
 
@@ -418,6 +427,15 @@ struct ChunkSplitterSettingsView: View {
                     + "a pause cut is deferred until the next speech starts or you stop, and uninterrupted audio is capped at 60 s per chunk. "
                     + "If the model cannot load or fails, only boundary detection falls back to DSP with the DSP detection settings. "
                     + "Other Evidence sources and standalone modes are unchanged. Changes take effect next session."
+            )
+        case .test:
+            Text(
+                "Test uses Adaptive's Silero CoreML thresholds and whisper evidence with a fixed \(VADSource.testPauseMs) ms silence duration. "
+                    + "Your saved silence duration is kept for the other sources. "
+                    + "Every captured sample, including silence, is sent in order, and trim and silence filtering do not apply. "
+                    + "A chunk ends at the first pause of \(VADSource.testPauseMs) ms; uninterrupted audio is capped at 60 s per chunk. "
+                    + "If the model cannot load or fails, evidence falls back to DSP and the fixed pause still applies. "
+                    + "Changes take effect next session."
             )
         case .dsp:
             switch settings.chunkSplitterMode {
@@ -664,16 +682,21 @@ struct ChunkSplitterSettingsView: View {
     private func globalChunkSplitterSettings() -> [(String, String)] {
         // This list intentionally mirrors the sessionStart config keys.
         let sileroConfiguration = SharedConfig.sileroEvidenceConfiguration()
+        let vadSource = SharedConfig.vadSource()
+        let storedSilenceMs = SharedConfig.chunkSplitterSilenceMs()
+        // Test overrides the saved pause, so the digest reports both values.
+        let endpointSilenceMs = vadSource == .test ? VADSource.testPauseMs : storedSilenceMs
         return [
             ("telemetryEnabled", SharedConfig.chunkSplitterTelemetryEnabled() ? "ON" : "OFF"),
-            ("vadSource", SharedConfig.vadSource().rawValue),
+            ("vadSource", vadSource.rawValue),
             ("sileroStartThreshold", "\(sileroConfiguration.startThreshold)"),
             ("sileroStopThreshold", "\(sileroConfiguration.stopThreshold)"),
             ("sileroSmoothingSteps", "\(sileroConfiguration.smoothingSteps)"),
             ("mode", SharedConfig.streamVadMode().rawValue),
             ("pause", SharedConfig.chunkSplitterPauseProfile().rawValue),
             ("staticRms", "\(SharedConfig.streamVadSpeechRms())"),
-            ("endpointSilence", "\(SharedConfig.chunkSplitterSilenceMs())ms"),
+            ("endpointSilence", "\(endpointSilenceMs)ms"),
+            ("storedEndpointSilence", "\(storedSilenceMs)ms"),
             ("onset", "\(SharedConfig.streamVadOnsetMs())ms"),
             ("endEvidence", "\(SharedConfig.streamVadEndEvidenceMs())ms"),
             ("resume", "\(SharedConfig.streamVadResumeMs())ms"),

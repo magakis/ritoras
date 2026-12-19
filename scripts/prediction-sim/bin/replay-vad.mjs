@@ -348,10 +348,11 @@ function rawConfigFromTelemetry(config) {
   };
 }
 
-// Absent stays absent; known sources pass through; anything else maps to DSP.
+// Absent stays absent; known sources pass through; anything else maps to DSP. Test and its DSP
+// fallback pass through too, so they never normalize to DSP.
 function normalizeVadSourceValue(value) {
   if (value === undefined || value === null) return value;
-  return ['silero', 'adaptive'].includes(value) ? value : 'dsp';
+  return ['silero', 'adaptive', 'test', 'test_fallback_dsp'].includes(value) ? value : 'dsp';
 }
 
 export function normalizeConfig(rawConfig = {}) {
@@ -1154,7 +1155,9 @@ export function replaySession(session, configInput = session.config, {
   ) || (session.recordedFrames ?? []).some(
     frame => Number.isFinite(frame.pr) || Number.isFinite(frame.pm),
   );
-  const isAdaptiveSource = (source) => typeof source === 'string' && source.startsWith('adaptive');
+  // Test shares Adaptive's whisper evidence, so its sessions (including the DSP fallback) skip too.
+  const isAdaptiveSource = (source) => typeof source === 'string'
+    && (source.startsWith('adaptive') || source === 'test' || source === 'test_fallback_dsp');
   const adaptiveSourceFields = [
     session.config?.vadSource,
     session.config?.effectiveVADSource,

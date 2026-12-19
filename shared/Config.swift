@@ -4,12 +4,18 @@ enum VADSource: String, CaseIterable {
     case dsp
     case silero
     case adaptive
+    case test
+
+    /// Endpoint silence Test always uses. The saved pause setting is kept and
+    /// applies again when another source is selected.
+    static let testPauseMs: Int = 2_400
 
     var displayName: String {
         switch self {
         case .dsp: return "DSP"
         case .silero: return "Silero CoreML"
         case .adaptive: return "Adaptive"
+        case .test: return "Test"
         }
     }
 }

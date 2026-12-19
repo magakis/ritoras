@@ -369,7 +369,7 @@ private final class VADContext: @unchecked Sendable {
     private var primingComplete = false
     private var sileroClassifier: SileroVADClassifier?
     private var didSileroFallback = false
-    // Adaptive only: whisper detector and its latest frame results (nil unless requestedVADSource == .adaptive).
+    // Adaptive and Test: whisper detector and its latest frame results (nil unless requestedVADSource is one of them).
     private let whisperDetector: VADWhisperDetector?
     private var adaptiveSelectedEvidence: VADEvidence?
     private var adaptiveLatestDetectorOutput: VADWhisperDetectorOutput?
@@ -391,14 +391,32 @@ private final class VADContext: @unchecked Sendable {
     // Adaptive continuous coverage (set by `configureContinuousCoverage` in `start`). When on, every
     // converted sample joins the contiguous accumulator once and legacy retained-gap storage is bypassed.
     private(set) var continuousCoverageEnabled = false
-    // Armed pause cut in session samples: the next confirmed onset sends the prefix up to it.
+    // Armed pause cut in session samples: the next confirmed onset sends the prefix up to it (Adaptive only).
     private var pendingCutSamples: Int?
     // Speech of the armed utterance, saved at arming. Valid only while pendingCutSamples is set.
     private var pendingCutSpeechSamples = 0
     // First idle->onsetPending frame start in session samples. Cleared on rejection, confirmation and route change.
     private var onsetPendingStartSample: Int?
-    // True from the first speech frame until the utterance arms its cut, so each utterance arms once.
+    // True from the first speech frame until the utterance arms its cut (Adaptive), or until its finalize
+    // decision (Test). Each utterance arms or finalizes once.
     private var continuousUtteranceOpen = false
+    // Test only: confirmed speech since the last emitted cut. Gates ordinary cuts; only an emission or forced cap resets it.
+    private var continuousSpeechSinceCut = 0
+    // Trailing silence evidence in samples since the last speech frame. Finalize places its cut from it.
+    private var continuousSilenceRunSamples = 0
+    // Set per frame when reliable quiet overrode the frame's evidence to silence.
+    private var continuousQuietFrame = false
+    // Quiet reference: complete 320-sample windows of raw 16 kHz PCM (before analysis filtering) as dBFS in
+    // a bounded ring, plus the speech windows that give the speech level.
+    private var pauseWindowDb = [Double](repeating: 0, count: pauseRingWindowCount)
+    private var pauseWindowsCompleted = 0
+    private var pauseWindowSumSquares: Double = 0
+    private var pauseWindowFill = 0
+    private var pauseWindowSpeech = false
+    private var pauseSpeechDb = [Double](repeating: 0, count: pauseSpeechRingWindowCount)
+    private var pauseSpeechCount = 0
+    // Frame dBFS at or below this threshold is quiet. Nil while the reference is unreliable.
+    private var pauseQuietThresholdDb: Double?
 
     init(
         gateConfig: VADGateConfig,
@@ -428,7 +446,7 @@ private final class VADContext: @unchecked Sendable {
         self.minChunkSamples = minChunkSamples
         self.maxNoiseSamples = maxNoiseSamples
         self.requestedVADSource = vadSource
-        self.whisperDetector = vadSource == .adaptive ? VADWhisperDetector() : nil
+        self.whisperDetector = (vadSource == .adaptive || vadSource == .test) ? VADWhisperDetector() : nil
         self.trimTrailingSilenceOnStopEnabled = trimTrailingSilenceOnStopEnabled
         self.vadSilenceFilteringEnabled = vadSilenceFilteringEnabled && endpointMachineEnabled
         self.vadSilenceFilteringPreRollSamples = max(0, vadSilenceFilteringPreRollSamples)
@@ -483,6 +501,7 @@ private final class VADContext: @unchecked Sendable {
         emittedSourceSpans.removeAll(keepingCapacity: true)
         discardedSourceSpans.removeAll(keepingCapacity: true)
         continuousSpillLost = false
+        resetPauseHistory()
         sourcePositionWatermark = 0
         chunkStartSessionSamples = nil
         chunkEndSessionSamples = nil
@@ -577,7 +596,7 @@ private final class VADContext: @unchecked Sendable {
         contiguousTrailingSilenceSamples = 0
         contiguousTrailingSilenceMinimumDb = nil
         contiguousTrailingSilencePeakAboveFloorDb = nil
-        // Continuous coverage invalidates onset candidates only; PCM, cursor and pending cut stay.
+        // Continuous coverage invalidates onset candidates only; PCM, cursor, pending cut and quiet reference stay.
         if continuousCoverageEnabled {
             adaptiveCandidateStartSample = nil
             onsetPendingStartSample = nil
@@ -632,9 +651,10 @@ private final class VADContext: @unchecked Sendable {
         return summary
     }
 
-    // Silero and Adaptive both run the Silero classifier; Adaptive adds the whisper detector.
+    // Silero and Adaptive both run the Silero classifier; Adaptive and Test add the whisper detector.
+    // Test shares Adaptive's evidence path and differs only in its cut policy (see `continuousTestPolicy`).
     private var usesClassifierSource: Bool {
-        requestedVADSource == .silero || requestedVADSource == .adaptive
+        requestedVADSource == .silero || requestedVADSource == .adaptive || requestedVADSource == .test
     }
 
     private var isClassifierEffective: Bool {
@@ -646,7 +666,13 @@ private final class VADContext: @unchecked Sendable {
     }
 
     private var isAdaptiveEffective: Bool {
-        requestedVADSource == .adaptive && isClassifierEffective
+        (requestedVADSource == .adaptive || requestedVADSource == .test) && isClassifierEffective
+    }
+
+    /// Test cut policy: a fixed pause with a 400 ms quiet suffix kept for the next chunk. Only continuous
+    /// coverage (chunked dictation) enables it.
+    private var continuousTestPolicy: Bool {
+        continuousCoverageEnabled && requestedVADSource == .test
     }
 
     private var effectiveVADSourceName: String {
@@ -657,6 +683,8 @@ private final class VADContext: @unchecked Sendable {
             return didSileroFallback ? "silero_fallback_dsp" : VADSource.silero.rawValue
         case .adaptive:
             return didSileroFallback ? "adaptive_fallback_dsp" : VADSource.adaptive.rawValue
+        case .test:
+            return didSileroFallback ? "test_fallback_dsp" : VADSource.test.rawValue
         }
     }
 
@@ -688,6 +716,7 @@ private final class VADContext: @unchecked Sendable {
         pendingCutSamples = nil
         onsetPendingStartSample = nil
         continuousUtteranceOpen = false
+        resetPauseHistory()
         guard usesClassifierSource else { return }
 
         let classifier = SileroVADClassifier()
@@ -725,12 +754,24 @@ private final class VADContext: @unchecked Sendable {
         didSileroFallback = true
         sileroEvidenceProcessor.reset()
         resetAdaptiveDetector()
-        let classifierName = requestedVADSource == .adaptive ? "Adaptive" : "Silero"
+        let classifierName: String
+        let fallbackReason: String
+        switch requestedVADSource {
+        case .adaptive:
+            classifierName = "Adaptive"
+            fallbackReason = "adaptive_model_error"
+        case .test:
+            classifierName = "Test"
+            fallbackReason = "test_model_error"
+        case .dsp, .silero:
+            classifierName = "Silero"
+            fallbackReason = "silero_model_error"
+        }
         FileLogger.shared.error(.audio, "\(classifierName) VAD failed — falling back to DSP",
                                 payload: ["error": error.localizedDescription])
         telemetrySink?.event(VADTelemetryEvent(
             kind: .vadSourceFallback,
-            reason: requestedVADSource == .adaptive ? "adaptive_model_error" : "silero_model_error",
+            reason: fallbackReason,
             config: sileroTelemetryConfiguration
         ))
     }
@@ -1222,7 +1263,7 @@ private final class VADContext: @unchecked Sendable {
                 fallBackToDSP(error: error)
             }
         }
-        let usesAdaptiveEvidence = usesSileroEvidence && requestedVADSource == .adaptive
+        let usesAdaptiveEvidence = usesSileroEvidence && (requestedVADSource == .adaptive || requestedVADSource == .test)
 
         // Adaptive measures 20 ms subframes; the stateful high-pass runs once per sample.
         let adaptiveSubframes: [AdaptiveSubframe]
@@ -1328,7 +1369,8 @@ private final class VADContext: @unchecked Sendable {
             trackAccumulatorSpeechEvidence(frameDb: frameDb, floorDb: output.floorDb, output: output)
             bufferHighWaterSamples = max(bufferHighWaterSamples, accumulatorSampleCount)
         }
-        if output.isSpeech {
+        // Test counts speech after the quiet override, further below.
+        if !continuousTestPolicy, output.isSpeech {
             speechSamples += frameLength
             contiguousTrailingSilenceSamples = 0
             contiguousTrailingSilenceMinimumDb = nil
@@ -1427,6 +1469,19 @@ private final class VADContext: @unchecked Sendable {
                 qualificationState = qualification.state
             }
 
+            if continuousTestPolicy {
+                // The quiet reference ingests this frame before its decision. Window speech uses pre-override evidence.
+                ingestPauseWindows(
+                    frame: frame,
+                    frameLength: frameLength,
+                    frameSpeech: endpointEvidence == .strong || endpointEvidence == .continuing
+                )
+                // A reliable quiet frame overrides non-strong evidence to silence. Strong speech always survives.
+                if let quietThresholdDb = pauseQuietThresholdDb, frameDb <= quietThresholdDb, endpointEvidence != .strong {
+                    endpointEvidence = .silence
+                }
+            }
+
             // Retention frames keep their vote (endpointEvidence is unchanged) but are excluded from
             // the trailing-silence run, so trim and stop cannot cut them.
             if endpointEvidence == .silence && adaptiveLatestDetectorOutput?.retentionEvidence != true {
@@ -1490,7 +1545,16 @@ private final class VADContext: @unchecked Sendable {
             }
             // Retention frames are pinned out of the trailing-silence run, so trim cannot cut them.
             // They still advance the endpoint silence counter, so finalization timing is unchanged.
-            if output.isSpeech {
+            if continuousTestPolicy {
+                ingestPauseWindows(
+                    frame: frame,
+                    frameLength: frameLength,
+                    frameSpeech: endpointEvidence == .strong || endpointEvidence == .continuing
+                )
+                if let quietThresholdDb = pauseQuietThresholdDb, frameDb <= quietThresholdDb, endpointEvidence != .strong {
+                    endpointEvidence = .silence
+                }
+            } else if output.isSpeech {
                 silenceSamples = 0
             } else {
                 silenceSamples += frameLength
@@ -1513,9 +1577,42 @@ private final class VADContext: @unchecked Sendable {
                 }
             }
             decisionSilenceSamples = Double(silenceSamples)
-            if silenceSamples >= silenceThresholdSamples {
+            if !continuousTestPolicy, silenceSamples >= silenceThresholdSamples {
                 decision = .finalizeUtterance(kind: .endpoint)
                 silenceSamples = 0
+            }
+        }
+
+        // Test continuous coverage: speech and the silence run count post-override. The cap goes first,
+        // then the decision opens or finalizes the utterance. A cap emission defers a same-frame finalize.
+        // Adaptive has no block here: its onset logic runs below, and its cut is armed at finalize.
+        var continuousEmission: VADEmission?
+        if continuousTestPolicy {
+            let frameIsSpeech = endpointEvidence == .strong || endpointEvidence == .continuing
+            if frameIsSpeech {
+                speechSamples += frameLength
+                continuousSpeechSinceCut += frameLength
+                continuousSilenceRunSamples = 0
+            } else {
+                continuousSilenceRunSamples += frameLength
+            }
+            continuousEmission = enforceContinuousCap()
+            if endpointMachineEnabled {
+                if case .startUtterance = decision {
+                    continuousUtteranceOpen = true
+                } else if case .finalizeUtterance = decision, continuousEmission == nil {
+                    continuousEmission = continuousFinalizeUtterance(
+                        previousEndpointState: previousEndpointState.rawValue
+                    )
+                }
+            } else if frameIsSpeech {
+                silenceSamples = 0
+                continuousUtteranceOpen = true
+            } else {
+                silenceSamples += frameLength
+                if continuousUtteranceOpen, silenceSamples >= silenceThresholdSamples, continuousEmission == nil {
+                    continuousEmission = continuousFinalizeUtterance(previousEndpointState: endpoint.state.rawValue)
+                }
             }
         }
 
@@ -1538,8 +1635,7 @@ private final class VADContext: @unchecked Sendable {
             resetUtteranceLevelReference()
         }
         // Adaptive continuous coverage: a confirmed onset sends the armed prefix; the onset stays buffered.
-        var continuousEmission: VADEmission?
-        if continuousCoverageEnabled {
+        if continuousCoverageEnabled, !continuousTestPolicy {
             if endpointMachineEnabled {
                 // The first idle->onsetPending frame starts the candidate. A rejection releases the
                 // candidate only; an armed cut is never touched here.
@@ -1574,6 +1670,12 @@ private final class VADContext: @unchecked Sendable {
             }
         }
         if endpointMachineEnabled {
+            if continuousTestPolicy,
+               previousEndpointState == .onsetPending,
+               endpoint.state == .idle {
+                // A rejected onset releases its candidate; an open utterance is not touched.
+                adaptiveCandidateStartSample = nil
+            }
             if case .startUtterance = decision {
                 if !continuousCoverageEnabled {
                     moveRetainedGapToAccumulator()
@@ -1611,7 +1713,9 @@ private final class VADContext: @unchecked Sendable {
             }
             utteranceQuietestStrongDb = nil
             sawReanchorDuringUtterance = false
-            if continuousCoverageEnabled {
+            if continuousTestPolicy {
+                // The Test block above decides the cut, after the cap.
+            } else if continuousCoverageEnabled {
                 armContinuousCut(reason: kind.rawValue, previousEndpointState: previousEndpointState.rawValue)
             } else if accumulatorSampleCount < minChunkSamples || speechSamples < minSpeechSamples {
                 telemetrySink?.event(VADTelemetryEvent(
@@ -1713,7 +1817,7 @@ private final class VADContext: @unchecked Sendable {
                 ])
             }
         }
-        if continuousCoverageEnabled, continuousEmission == nil {
+        if continuousCoverageEnabled, !continuousTestPolicy, continuousEmission == nil {
             continuousEmission = enforceContinuousCap()
         }
         return continuousEmission
@@ -2575,6 +2679,123 @@ private final class VADContext: @unchecked Sendable {
         )
     }
 
+    /// Test continuous coverage: the quiet cut point for a finalize at the decision edge D. The chunk ends at
+    /// D - 6400 (400 ms), and that 400 ms suffix is kept for the next chunk. The cut is legal only when the
+    /// whole suffix is silence and the chunk keeps the minimum; otherwise nil, and the utterance merges.
+    private func continuousQuietCutSample(cursor: Int) -> Int? {
+        let quietSuffixSamples = 6_400
+        let cut = sessionElapsedSamples - quietSuffixSamples
+        guard continuousSilenceRunSamples >= quietSuffixSamples, cut - cursor >= minChunkSamples else {
+            return nil
+        }
+        return cut
+    }
+
+    /// Test continuous coverage: a finalize sends now, cut at the quiet point, when the utterance has fresh
+    /// confirmed speech and the minimums hold. Otherwise the pending PCM stays buffered and merges into what
+    /// follows. Only an emission moves the cursor and resets the speech counts, so no PCM is lost on a merge.
+    private func continuousFinalizeUtterance(previousEndpointState: String) -> VADEmission? {
+        guard continuousUtteranceOpen else { return nil }
+        continuousUtteranceOpen = false
+        silenceSamples = 0
+        let cursor = chunkStartSessionSamples ?? sessionElapsedSamples
+        let cutSample = continuousQuietCutSample(cursor: cursor)
+        let freshSpeech = continuousSpeechSinceCut > 0
+        let eligible = freshSpeech && speechSamples >= minSpeechSamples && cutSample != nil
+        guard let cutSample, eligible else {
+            let pendingSamples = sessionElapsedSamples - cursor
+            telemetrySink?.event(VADTelemetryEvent(
+                kind: .outcome,
+                samples: pendingSamples,
+                reason: freshSpeech ? "below_minimums_merged" : "no_speech_since_cut",
+                speechMs: Double(speechSamples) / 16.0,
+                totalMs: Double(pendingSamples) / 16.0,
+                endpointState: previousEndpointState
+            ))
+            return nil
+        }
+        let emission = emitContinuousPrefix(
+            requestedSamples: cutSample - cursor,
+            reason: "endpoint",
+            silenceMs: Double(continuousSilenceRunSamples) / 16.0,
+            speechMs: Double(speechSamples) / 16.0,
+            endpointState: endpoint.state.rawValue
+        )
+        speechSamples = 0
+        continuousSpeechSinceCut = 0
+        return emission
+    }
+
+    /// Adaptive continuous coverage: folds raw PCM into complete 320-sample RMS windows. Windows are aligned
+    /// to session samples, so any callback partition of the same PCM yields the same flags.
+    private func ingestPauseWindows(frame: [Float], frameLength: Int, frameSpeech: Bool) {
+        let count = min(frameLength, frame.count)
+        var index = 0
+        while index < count {
+            let take = min(pauseWindowSamples - pauseWindowFill, count - index)
+            var sumSquares = pauseWindowSumSquares
+            for sampleIndex in index..<(index + take) {
+                let value = Double(frame[sampleIndex])
+                sumSquares += value * value
+            }
+            pauseWindowSumSquares = sumSquares
+            pauseWindowFill += take
+            if frameSpeech {
+                pauseWindowSpeech = true
+            }
+            index += take
+            if pauseWindowFill == pauseWindowSamples {
+                completePauseWindow()
+            }
+        }
+    }
+
+    /// Adaptive continuous coverage: completes one window. Its dBFS enters the ring, and the speech ring too when
+    /// the window had speech. The quiet threshold is recomputed here; it alone drives the per-frame quiet override.
+    private func completePauseWindow() {
+        let meanSquare = max(pauseWindowSumSquares / Double(pauseWindowSamples), pauseDbClampMeanSquare)
+        let windowDb = 10 * log10(meanSquare)
+        pauseWindowDb[pauseWindowsCompleted % pauseRingWindowCount] = windowDb
+        if pauseWindowSpeech {
+            pauseSpeechDb[pauseSpeechCount % pauseSpeechRingWindowCount] = windowDb
+            pauseSpeechCount += 1
+        }
+        pauseWindowsCompleted += 1
+        pauseQuietThresholdDb = computePauseQuietThresholdDb()
+        pauseWindowFill = 0
+        pauseWindowSumSquares = 0
+        pauseWindowSpeech = false
+    }
+
+    /// Adaptive continuous coverage: clears the pause reference for a new session. Ring slots are read only
+    /// after they are written in this session, so the rings need no clearing.
+    private func resetPauseHistory() {
+        pauseWindowsCompleted = 0
+        pauseWindowFill = 0
+        pauseWindowSumSquares = 0
+        pauseWindowSpeech = false
+        pauseSpeechCount = 0
+        pauseQuietThresholdDb = nil
+    }
+
+    /// Adaptive continuous coverage: the quiet floor is the 20th percentile of the window ring, and the speech
+    /// level is the median of confirmed-speech windows. No quiet claim while warming up, with too few speech
+    /// windows, or when the levels are less than 20 dB apart. Quiet means floor + 6 dB.
+    private func computePauseQuietThresholdDb() -> Double? {
+        let completed = pauseWindowsCompleted
+        guard completed >= pauseWarmupWindowCount else { return nil }
+        let speechCount = min(pauseSpeechCount, pauseSpeechRingWindowCount)
+        guard speechCount >= pauseSpeechMinWindowCount else { return nil }
+        let floorDb = pauseRingPercentileDb(
+            pauseWindowDb,
+            count: min(completed, pauseRingWindowCount),
+            percentile: pauseFloorPercentile
+        )
+        let speechDb = pauseRingPercentileDb(pauseSpeechDb, count: speechCount, percentile: 0.5)
+        guard speechDb - floorDb >= pauseMinSeparationDb else { return nil }
+        return floorDb + pauseQuietMarginDb
+    }
+
     /// Adaptive continuous coverage: returns the next cap that is still due after `process`, one emission
     /// per call. `nil` means nothing more is due. Each emitted prefix shrinks the buffer, so a caller
     /// loop terminates.
@@ -2585,13 +2806,15 @@ private final class VADContext: @unchecked Sendable {
         return enforceContinuousCap()
     }
 
-    /// Adaptive continuous coverage: bounds the buffered suffix at the cap. An armed pause is not a
-    /// confirmed cut, so the cap never splits at it: exactly the cap is sent ("forced_cap"), and the
-    /// stale cut marker is cleared. The endpoint and detector history are preserved.
+    /// Continuous coverage: bounds the buffered suffix at the cap. An armed pause is not a confirmed cut, so the
+    /// cap never splits at it: exactly the cap is sent ("forced_cap"), and the stale cut marker is cleared. The
+    /// endpoint and detector history are preserved.
     private func enforceContinuousCap() -> VADEmission? {
         let cap = maximumDiskRecoveryChunkSamples
         guard accumulatorSampleCount >= cap, chunkStartSessionSamples != nil else { return nil }
         pendingCutSamples = nil
+        // A forced cut resets the speech since the last cut, so the next ordinary cut needs fresh speech.
+        continuousSpeechSinceCut = 0
         let speechMs = Double(speechSamples) / 16.0
         if !continuousSpillLost {
             // Latched sessions release the buffer without a send, so no cap split is logged for them.
@@ -2735,6 +2958,9 @@ private final class VADContext: @unchecked Sendable {
         loudFlatStreakStartSeconds = nil
         loudFlatTerminatorActive = false
         pendingCutSamples = nil
+        continuousUtteranceOpen = false
+        continuousSpeechSinceCut = 0
+        continuousSilenceRunSamples = 0
         let decisionTimeEndpointState = endpoint.state.rawValue
         let stopTailSnapshot = StopTailSnapshot(
             hasPendingSpeechEvidence: speechSamples > 0 || retainedGapHasSpeechEvidence
@@ -3091,6 +3317,27 @@ private func adjustDiskRecoverySpansForStop(
 
 private let maximumDiskRecoveryChunkSamples = 60 * 16_000
 
+// Adaptive continuous quiet reference: 20 ms windows of raw PCM summarized in dBFS in a 256-window ring.
+// The floor is the 20th percentile of that ring; the speech level is the median of speech windows in a
+// 64-window ring. Quiet means floor + 6 dB, and only when the ring is warm and the levels are 20 dB apart.
+private let pauseWindowSamples = 320
+private let pauseRingWindowCount = 256
+private let pauseSpeechRingWindowCount = 64
+private let pauseWarmupWindowCount = 50
+private let pauseSpeechMinWindowCount = 8
+private let pauseFloorPercentile = 0.2
+private let pauseQuietMarginDb = 6.0
+private let pauseMinSeparationDb = 20.0
+// Silent windows clamp here instead of -Infinity: 10^(-120/10) is the mean-square floor.
+private let pauseDbClampMeanSquare = pow(10.0, -120.0 / 10.0)
+
+/// Nearest-rank percentile of the first `count` ring entries, computed from a sorted copy.
+private func pauseRingPercentileDb(_ ring: [Double], count: Int, percentile: Double) -> Double {
+    let sorted = ring.prefix(count).sorted()
+    let rank = max(1, Int((percentile * Double(count)).rounded(.up)))
+    return sorted[rank - 1]
+}
+
 private func emitDiskRecoverySpans(
     from url: URL,
     spans: [SourceSampleSpan],
@@ -3234,6 +3481,9 @@ actor StreamingAudioRecorder {
 
     private let engine = AVAudioEngine()
     private var isRecording = false
+    /// True when the current session uses Test's fixed-pause cut policy (chunked dictation, no continuous-buffer
+    /// consumer). Snapshotted once per `start` and cleared when a start fails; the sender reads it after `start`.
+    private(set) var usesTestChunkPolicy = false
     private var sessionWAVURL: URL?
     private var onChunk: ChunkHandler?
     private var onChunkSplitterState: ((ChunkSplitterFrameState) -> Void)?
@@ -3272,11 +3522,13 @@ actor StreamingAudioRecorder {
     // MARK: - Initialization
 
     init() {
-        let silenceSamples = Int(Double(SharedConfig.chunkSplitterSilenceMs()) * 16.0)
+        let vadSource = SharedConfig.vadSource()
+        // Test overrides the resolved pause at runtime only; the stored chunk-splitter setting is not rewritten.
+        let pauseMs = vadSource == .test ? VADSource.testPauseMs : SharedConfig.chunkSplitterSilenceMs()
+        let silenceSamples = Int(Double(pauseMs) * 16.0)
         let minSpeechSamples = Int(Double(SharedConfig.streamVadMinSpeechMs()) * 16.0)
         let minChunkSamples = Int(Double(SharedConfig.streamVadMinChunkMs()) * 16.0)
         let maxNoiseSamples = Int(SharedConfig.streamVadMaxNoiseSec() * 16000.0)
-        let vadSource = SharedConfig.vadSource()
         let trimTrailingSilenceOnStopEnabled = SharedConfig.trimTrailingSilenceOnStopEnabled()
         let vadSilenceFilteringEnabled = SharedConfig.vadSilenceFilteringEnabled()
         let vadSilenceFilteringPreRollMs = min(
@@ -3398,6 +3650,7 @@ actor StreamingAudioRecorder {
                 vadQueue.sync { vad.releaseSileroClassifier() }
                 self.onChunk = nil
                 self.onChunkSplitterState = nil
+                usesTestChunkPolicy = false
                 isRecording = false
                 AudioSession.deactivate()
             }
@@ -3406,8 +3659,11 @@ actor StreamingAudioRecorder {
         self.onChunk = onChunk
         self.onChunkSplitterState = onChunkSplitterState
         self.telemetryFlushable = telemetry as? VADTelemetryFlushable
-        // Session policy: only requested Adaptive streams without a continuous-buffer consumer.
-        vad.configureContinuousCoverage(enabled: vad.requestedVADSource == .adaptive && onContinuousBuffer == nil)
+        // Session policy: requested Adaptive or Test streams without a continuous-buffer consumer.
+        let continuousCoverage = (vad.requestedVADSource == .adaptive || vad.requestedVADSource == .test)
+            && onContinuousBuffer == nil
+        vad.configureContinuousCoverage(enabled: continuousCoverage)
+        usesTestChunkPolicy = continuousCoverage && vad.requestedVADSource == .test
         vad.prepareForSession()
         vad.setTelemetrySink(telemetry)
 
@@ -3548,7 +3804,7 @@ actor StreamingAudioRecorder {
         var startedPayload: [String: Any] = [
             "rms": vadGateConfig.staticRms,
             "mode": vadGateConfig.mode.rawValue,
-            "silenceMs": SharedConfig.chunkSplitterSilenceMs(),
+            "silenceMs": vad.silenceThresholdSamples / 16,
             "minSpeechMs": SharedConfig.streamVadMinSpeechMs(),
             "minChunkMs": SharedConfig.streamVadMinChunkMs(),
             "maxNoiseSec": SharedConfig.streamVadMaxNoiseSec(),

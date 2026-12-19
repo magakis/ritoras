@@ -3,6 +3,90 @@ import Foundation
 import AVFoundation
 import UIKit
 
+/// Wakes one recording's chunk consumer. Signals coalesce: a signal sent while no
+/// one waits is kept as a single pending wake, so an enqueue that lands between the
+/// consumer's empty check and its wait is never lost.
+final class ChunkConsumerWake: @unchecked Sendable {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
+    // Guards every field. Each wait carries an id so a timeout or cancel left over from
+    // an earlier wait can never release a later one.
+    private let lock = NSLock()
+    private var pending = false
+    private var finished = false
+    private var waiter: Waiter?
+
+    func signal() {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        guard let current = waiter else {
+            pending = true
+            lock.unlock()
+            return
+        }
+        waiter = nil
+        lock.unlock()
+        current.continuation.resume()
+    }
+
+    /// Releases current and later waits; used when a recording's queue is replaced.
+    func finish() {
+        lock.lock()
+        finished = true
+        let current = waiter
+        waiter = nil
+        lock.unlock()
+        current?.continuation.resume()
+    }
+
+    /// Returns on the next signal, on `finish()`, on cancellation, or after the timeout.
+    /// The timeout keeps the consumer's transport-health check running while idle, so
+    /// callers must re-check their state after every return.
+    func wait(timeoutNanoseconds: UInt64) async {
+        let waitID = UUID()
+        var timeoutTask: Task<Void, Never>?
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if pending {
+                    pending = false
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                if finished || Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                let displaced = waiter
+                waiter = Waiter(id: waitID, continuation: continuation)
+                lock.unlock()
+                // A concurrent wait takes over the slot; the displaced caller returns and re-checks.
+                displaced?.continuation.resume()
+                timeoutTask = Task {
+                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    self.resumeWait(waitID)
+                }
+            }
+        } onCancel: {
+            self.resumeWait(waitID)
+        }
+        timeoutTask?.cancel()
+    }
+
+    private func resumeWait(_ waitID: UUID) {
+        lock.lock()
+        guard let current = waiter, current.id == waitID else { lock.unlock(); return }
+        waiter = nil
+        lock.unlock()
+        current.continuation.resume()
+    }
+}
+
 /// Thread-safe in-memory queue of audio chunks awaiting WebSocket send.
 /// Shared between the chunk splitter audio thread (producer, off-MainActor), the
 /// @MainActor view model, and the background consumer Task. Marked
@@ -22,14 +106,22 @@ final class ChunkSendQueue: @unchecked Sendable {
     private var chunks: [(UInt32, [Float])] = []
     private var producedChunks = 0
     private var recordingActive = false
+    private var wake = ChunkConsumerWake()
     private let lock = NSLock()
+
+    /// Wake for the current recording's consumer. Replaced on each new recording so a
+    /// previous session's consumer cannot be woken by, or wake into, the next one.
+    var consumerWake: ChunkConsumerWake { lock.lock(); defer { lock.unlock() }; return wake }
 
     @discardableResult
     func enqueue(id: UInt32, samples: [Float]) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        guard recordingActive else { return false }
+        lock.lock()
+        guard recordingActive else { lock.unlock(); return false }
         chunks.append((id, samples))
         producedChunks += 1
+        let currentWake = wake
+        lock.unlock()
+        currentWake.signal()
         return true
     }
 
@@ -65,23 +157,33 @@ final class ChunkSendQueue: @unchecked Sendable {
     }
 
     func setRecordingActive(_ value: Bool) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         recordingActive = value
+        let currentWake = wake
+        lock.unlock()
+        currentWake.signal()
     }
 
     /// Reset queue contents for a new recording (keeps recordingActive).
     func resetForNewRecording() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         chunks.removeAll()
         producedChunks = 0
+        let previousWake = wake
+        wake = ChunkConsumerWake()
+        lock.unlock()
+        previousWake.finish()
     }
 
     /// Full reset including recordingActive (used by cancel).
     func clearAll() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         chunks.removeAll()
         producedChunks = 0
         recordingActive = false
+        let currentWake = wake
+        lock.unlock()
+        currentWake.signal()
     }
 
     private func recoveryCapacitySnapshot() -> (depth: Int, isRecordingActive: Bool) {
@@ -356,6 +458,9 @@ final class DictationViewModel: ObservableObject {
     private let chunkSendQueue = ChunkSendQueue()
     private var streamConnectTask: Task<Void, Never>?
     private var chunkConsumerTask: Task<StreamChunkConsumerOutcome, Never>?
+    /// The current recording's Test chunk policy, captured right after its recorder's start() succeeds.
+    /// Reset at each queue setup so a previous recording's value never carries over.
+    private var chunkConsumerUsesTestPolicy = false
     private var receiveTask: Task<String, Error>?
     // A replacement may need a new receiver while the prior session still awaits its final.
     private var streamReceiveTaskSessionID: UUID?
@@ -1579,6 +1684,7 @@ final class DictationViewModel: ObservableObject {
             chunkFinalResultKinds.removeAll()
             chunkSendQueue.resetForNewRecording()
             chunkSendQueue.setRecordingActive(true)
+            chunkConsumerUsesTestPolicy = false
 
             let config = SharedConfig.load()
 
@@ -1655,6 +1761,8 @@ final class DictationViewModel: ObservableObject {
                     telemetry: streamChunkSplitterTelemetry,
                     onRecordingWriteFailure: { capture?.recordProducerFailure() }
                 )
+                // The policy is only defined once start() has succeeded.
+                chunkConsumerUsesTestPolicy = await recorder.usesTestChunkPolicy
                 if await shouldAbortStartingSession(id) {
                     await recorder.stop(recoverDiskRemainder: false, sessionID: id)
                     return
@@ -1730,6 +1838,7 @@ final class DictationViewModel: ObservableObject {
         chunkFinalResultKinds.removeAll()
         chunkSendQueue.resetForNewRecording()
         chunkSendQueue.setRecordingActive(true)
+        chunkConsumerUsesTestPolicy = false
 
         let producer = ContinuousFrameProducer(queue: chunkSendQueue)
         continuousFrameProducer = producer
@@ -2075,12 +2184,15 @@ final class DictationViewModel: ObservableObject {
 
         chunkConsumerTask?.cancel()
         let consumerClient = client
+        // Captured here, after the stale check above, so this session's value is never a later recording's.
+        let consumerUsesTestPolicy = chunkConsumerUsesTestPolicy
         chunkConsumerTask = Task { [weak self] in
             guard let self else { return .cancelled }
             return await self.runChunkConsumer(
                 client: consumerClient,
                 sessionID: sessionID,
-                aacSourceSampleRate: aacSourceSampleRate)
+                aacSourceSampleRate: aacSourceSampleRate,
+                usesTestChunkPolicy: consumerUsesTestPolicy)
         }
 
         let sinceRecordingStartSec = recordingStartTime.map {
@@ -3979,11 +4091,16 @@ final class DictationViewModel: ObservableObject {
     private func runChunkConsumer(
         client: WhisperStreamClient,
         sessionID: UUID,
-        aacSourceSampleRate: Int
+        aacSourceSampleRate: Int,
+        usesTestChunkPolicy: Bool
     ) async -> StreamChunkConsumerOutcome {
         let backoff = SharedConfig.Defaults.streamChunkRetryBackoffSeconds
         // Continuous Stream sends frames, not VAD chunks, so it keeps no per-frame review rows.
         let continuousSession = activeDictationMode == .unifiedStream
+        // Test wakes on enqueue, using the policy captured for this recording; other routes keep the fixed idle poll.
+        let idlePollNanoseconds: UInt64 = 100_000_000
+        let wakesOnEnqueue = usesTestChunkPolicy
+        let consumerWake = chunkSendQueue.consumerWake
         var aacEncoder: StreamingAACChunkEncoder?
         while !Task.isCancelled {
             guard activeID == sessionID else { return .cancelled }
@@ -4024,8 +4141,13 @@ final class DictationViewModel: ObservableObject {
                 let stillRecording = chunkSendQueue.isRecordingActive
                 let queueEmpty = chunkSendQueue.isEmpty
                 if !stillRecording && queueEmpty { return .drained }
+                if wakesOnEnqueue {
+                    // Timeout still returns here so the transport-health check above runs.
+                    await consumerWake.wait(timeoutNanoseconds: idlePollNanoseconds)
+                    continue
+                }
                 do {
-                    try await Task.sleep(nanoseconds: 100_000_000)
+                    try await Task.sleep(nanoseconds: idlePollNanoseconds)
                 } catch {
                     return .cancelled
                 }

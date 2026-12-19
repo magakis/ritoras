@@ -22,6 +22,7 @@ final class KeyboardSettingsPanel: UIView {
         case .dsp: return "DSP"
         case .silero: return "Silero"
         case .adaptive: return "Adaptive"
+        case .test: return "Test"
         }
     })
     private let trimTrailingSilenceOnStopSwitch = UISwitch()

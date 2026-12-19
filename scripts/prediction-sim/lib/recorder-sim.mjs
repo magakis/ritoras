@@ -46,6 +46,32 @@ const GAP_SPEECH_PEAK_ABOVE_FLOOR_DB = 6;
 const MAX_STRONG_GUST_FRAME_DURATION_S = 0.02;
 const STOP_FLUSH_MINIMUM_SAMPLES = 250 * 16;
 const MAX_DISK_RECOVERY_CHUNK_SAMPLES = 60 * 16_000;
+// Adaptive continuous quiet reference (plan 2026-12-19 step 2): 20 ms windows of raw PCM summarized
+// in dBFS in a 256-window ring. The quiet floor is the 20th percentile of that ring, and the speech
+// level is the median of confirmed-speech windows in a 64-window ring. Quiet means floor + 6 dB, and
+// only when the ring is warm and the two levels are at least 20 dB apart. Otherwise no quiet is claimed.
+const PAUSE_WINDOW_SAMPLES = 320;
+const PAUSE_RING_WINDOW_COUNT = 256;
+const PAUSE_SPEECH_RING_WINDOW_COUNT = 64;
+const PAUSE_WARMUP_WINDOW_COUNT = 50;
+const PAUSE_SPEECH_MIN_WINDOW_COUNT = 8;
+const PAUSE_FLOOR_PERCENTILE = 0.2;
+const PAUSE_QUIET_MARGIN_DB = 6;
+const PAUSE_MIN_SEPARATION_DB = 20;
+// Silent windows clamp here instead of -Infinity: 10^(-120/10) is the mean-square floor.
+const PAUSE_DB_CLAMP_MEAN_SQUARE = 10 ** (-120 / 10);
+// Test policy timing (plan 2026-12-19 decision 11): one 16 kHz clock. A 2,400 ms pause ends the
+// utterance; the final 400 ms (6,400 samples) stays buffered for the next chunk or stop.
+const TEST_ENDPOINT_SILENCE_MS = 2400;
+const TEST_RETAINED_SAMPLES = 400 * 16;
+
+// Nearest-rank percentile over the first `count` ring entries. Ring order does not matter because the
+// values are sorted from a copy, so the result is the same as Swift's sort-based computation.
+function pauseRingPercentileDb(ring, count, percentile) {
+  const sorted = Float64Array.from(ring.subarray(0, count)).sort();
+  const rank = Math.max(1, Math.ceil(percentile * count));
+  return sorted[rank - 1];
+}
 const POST_FINALIZE_SOFT_LATCH_SUPPRESSION_SAMPLES = 700 * 16;
 export const VAD_POST_ROLL_SAMPLES = 400 * 16;
 
@@ -403,14 +429,18 @@ export function makeRecorderHarness({
   const recorderFrameDuration = frameMs / 1000;
   const requestedVADSource = recorderConfig.vadSource === 'silero'
     ? 'silero'
-    : recorderConfig.vadSource === 'adaptive' ? 'adaptive' : 'dsp';
+    : recorderConfig.vadSource === 'adaptive' ? 'adaptive'
+      : recorderConfig.vadSource === 'test' ? 'test' : 'dsp';
   const effectiveVADSource = requestedVADSource === 'silero'
     && recorderConfig.effectiveVADSource === 'silero_fallback_dsp'
     ? 'silero_fallback_dsp'
     : requestedVADSource === 'adaptive'
       && recorderConfig.effectiveVADSource === 'adaptive_fallback_dsp'
       ? 'adaptive_fallback_dsp'
-      : requestedVADSource;
+      : requestedVADSource === 'test'
+        && recorderConfig.effectiveVADSource === 'test_fallback_dsp'
+        ? 'test_fallback_dsp'
+        : requestedVADSource;
   const sileroConfiguration = normalizeSileroEvidenceConfig(recorderConfig);
   const featureEnabled = Boolean(utteranceRelativeResetEnabled && endpointMachineEnabled);
   const utteranceEstablishSamples = clampInteger(
@@ -427,6 +457,9 @@ export function makeRecorderHarness({
   const endpoint = makeEndpoint(endpointSilenceMs, {
     ...endpointConfig,
     ambiguousDecayEnabled: featureEnabled,
+    // Test applies its pause after both the top-level and nested overrides. It is runtime-only:
+    // silenceThresholdSamples and the exported clocks read the same endpoint configuration.
+    ...(requestedVADSource === 'test' ? { endpointSilenceMs: TEST_ENDPOINT_SILENCE_MS } : {}),
   });
   const gate = makeGate(gateConfig);
   const harness = {
@@ -592,14 +625,20 @@ export function makeRecorderHarness({
     quietLatchStartFloorDb: null,
     quietLatchCoverageMs: 0,
     sawReanchorDuringUtterance: false,
-    primingComplete: effectiveVADSource === 'silero' || effectiveVADSource === 'adaptive'
+    primingComplete: effectiveVADSource === 'silero'
+      || effectiveVADSource === 'adaptive'
+      || effectiveVADSource === 'test'
       || gate.snapshot.floorDb === null,
     sessionConfig: null,
     // Continuous Adaptive coverage (plan 2026-12-18). Requested Adaptive only, including fallback
     // to DSP. One contiguous pending interval [continuousNextUnsent, sessionElapsedSamples) is
     // delivered in source order; no accumulator, shedding, trim or filtering runs on this path.
-    continuousCoverageEnabled: requestedVADSource === 'adaptive',
+    // Adaptive and Test both get continuous chunk coverage. Their cut policies are separate: the
+    // Adaptive armed-cut state below is HEAD's, and the Test state after it is staged.
+    continuousCoverageEnabled: requestedVADSource === 'adaptive' || requestedVADSource === 'test',
+    continuousTestPolicy: requestedVADSource === 'test',
     continuousNextUnsent: 0,
+    // Adaptive only: armed-pause state from ed297c2.
     continuousCutArmed: false,
     continuousCutSample: null,
     continuousCutKind: null,
@@ -607,6 +646,24 @@ export function makeRecorderHarness({
     continuousCutSpeechSamples: 0,
     continuousCandidateStart: null,
     continuousUtteranceOpen: false,
+    // Confirmed speech since the last emitted cut. Gates ordinary cuts. Only an emission resets it,
+    // so merged material keeps its speech and a fresh cut needs fresh speech.
+    continuousSpeechSinceCut: 0,
+    // Quiet reference: complete 320-sample windows as dBFS in a bounded ring, plus the confirmed-speech
+    // windows that give the speech level.
+    pauseWindowDb: new Float64Array(PAUSE_RING_WINDOW_COUNT),
+    pauseWindowsCompleted: 0,
+    pauseWindowSumSquares: 0,
+    pauseWindowFill: 0,
+    pauseWindowSpeech: false,
+    pauseSpeechDb: new Float64Array(PAUSE_SPEECH_RING_WINDOW_COUNT),
+    pauseSpeechCount: 0,
+    // Frame dBFS at or below this threshold is quiet. Null while the reference is unreliable.
+    pauseQuietThresholdDb: null,
+    // Samples of trailing silence evidence since the last speech frame. Finalize reads it to place its cut.
+    continuousSilenceRunSamples: 0,
+    // Set per frame when reliable quiet overrode the frame's evidence to silence.
+    continuousQuietFrame: false,
 
     emitEvent(event) {
       if (typeof onEvent === 'function') onEvent(event);
@@ -702,7 +759,7 @@ export function makeRecorderHarness({
 
     // Emits [startSample, endSample) as contiguous chunks capped at MAX_DISK_RECOVERY_CHUNK_SAMPLES
     // and advances the continuous cursor. Empty or backwards ranges emit nothing.
-    continuousEmitRange(startSample, endSample, reason, { stop = false, speechMs = 0 } = {}) {
+    continuousEmitRange(startSample, endSample, reason, { stop = false, speechMs = 0, silenceMs = null } = {}) {
       if (endSample <= startSample) return;
       let cursor = startSample;
       while (cursor < endSample) {
@@ -721,6 +778,9 @@ export function makeRecorderHarness({
           s1: (cursor + samples) / 16,
           sourceStartSample: cursor,
           sourceEndSample: cursor + samples,
+          // Test only: silence run behind the cut and the emission time on the session clock.
+          ...(silenceMs === null ? {} : { silenceMs }),
+          ...(this.continuousTestPolicy ? { emittedAtSample: this.sessionElapsedSamples } : {}),
           ...(stop ? { es: 'stop' } : {}),
         }, [{ startSample: cursor, endSample: cursor + samples }]);
         cursor += samples;
@@ -728,8 +788,8 @@ export function makeRecorderHarness({
       this.continuousNextUnsent = endSample;
     },
 
-    // Start of the trailing silence run, clamped to the pending interval. The armed cut is recorded
-    // here at finalize, so confirmation can only move the boundary later, never into the pause.
+    // Adaptive only (ed297c2): start of the trailing silence run, clamped to the pending interval.
+    // The armed cut is recorded here at finalize, so confirmation can only move the boundary later.
     continuousPauseStart() {
       const next = this.continuousNextUnsent;
       return Math.min(
@@ -738,9 +798,9 @@ export function makeRecorderHarness({
       );
     },
 
-    // Finalize (or a pause, endpoint machine off) arms a cut once per open utterance and never sends.
-    // Minima gate only the arming: below them the utterance merges into the next one. Per-utterance
-    // counts reset either way. An earlier armed pause is kept, since it still bounds the next onset.
+    // Adaptive only (ed297c2): finalize (or a pause, endpoint machine off) arms a cut once per open
+    // utterance and never sends. Minima gate only the arming: below them the utterance merges into
+    // the next one. An earlier armed pause is kept, since it still bounds the next onset.
     continuousArmCut(kind, previousState) {
       if (kind === 'endpoint') {
         this.postFinalizeSoftLatchSuppressionSamplesRemaining = POST_FINALIZE_SOFT_LATCH_SUPPRESSION_SAMPLES;
@@ -772,26 +832,25 @@ export function makeRecorderHarness({
       this.silenceSamples = 0;
     },
 
-    // The first idle→onsetPending frame is the candidate start. Later confirmation uses it for pre-roll.
+    // Adaptive only (ed297c2): the first idle→onsetPending frame is the candidate start.
     continuousBeginCandidate(frameStartSamples) {
       this.continuousCandidateStart = frameStartSamples;
     },
 
-    // A false start drops only the candidate. The armed cut survives for the next confirmed onset.
+    // Adaptive only (ed297c2): a false start drops only the candidate. The armed cut survives.
     continuousRejectCandidate() {
       this.continuousCandidateStart = null;
     },
 
+    // Adaptive only (ed297c2).
     continuousClearCut() {
       this.continuousCutArmed = false;
       this.continuousCutKind = null;
       this.continuousCutSample = null;
     },
 
-    // A confirmed onset sends the armed prefix through the pause. The cut is
-    // max(armed pause, candidateStart - preRoll, unsent cursor): the new side keeps its pre-roll and
-    // the onset frame stays buffered. A prefix below the minimum merges instead of cutting. Direct
-    // confirmation with no candidate uses the current frame start.
+    // Adaptive only (ed297c2): a confirmed onset sends the armed prefix through the pause. The cut is
+    // max(armed pause, candidateStart - preRoll, unsent cursor). A prefix below the minimum merges.
     continuousConfirmStart(frameStartSamples, frameSamples) {
       const candidateStart = this.continuousCandidateStart ?? frameStartSamples;
       this.continuousCandidateStart = null;
@@ -817,53 +876,212 @@ export function makeRecorderHarness({
       });
     },
 
-    // Bounds pending PCM at the cap. Every forced cut is exactly MAX_DISK_RECOVERY_CHUNK_SAMPLES.
-    // An armed pause is never a cut point here; only a confirmed onset cuts there.
-    continuousApplyCap() {
-      if (this.continuousCandidateStart !== null
-        && this.continuousCandidateStart < this.continuousNextUnsent) {
-        this.continuousRejectCandidate();
+    // Test only: finalize cut at decision sample D. Sends [cursor, D - 6,400) and leaves
+    // [D - 6,400, D) buffered. The suffix must be a legal quiet run, meaning the silence run since
+    // the last speech frame covers all of it. Returns null when no legal cut exists, so the caller
+    // merges. A cut at D is never substituted.
+    continuousQuietCutSample() {
+      const cut = this.sessionElapsedSamples - TEST_RETAINED_SAMPLES;
+      if (this.continuousSilenceRunSamples < TEST_RETAINED_SAMPLES) return null;
+      if (cut <= this.continuousNextUnsent) return null;
+      if (cut - this.continuousNextUnsent < this.minChunkSamples) return null;
+      return cut;
+    },
+
+    // Finalize sends now when the utterance has fresh confirmed speech and the minimums hold. Otherwise
+    // the pending PCM stays buffered and merges into what follows. Only an emission moves the cursor
+    // and resets the speech count, so no PCM is lost on a merge.
+    continuousFinalizeUtterance(kind, previousState) {
+      if (kind === 'endpoint') {
+        this.postFinalizeSoftLatchSuppressionSamplesRemaining = POST_FINALIZE_SOFT_LATCH_SUPPRESSION_SAMPLES;
       }
+      if (!this.continuousUtteranceOpen) return;
+      this.continuousUtteranceOpen = false;
+      this.silenceSamples = 0;
+      const next = this.continuousNextUnsent;
+      const cutSample = this.continuousQuietCutSample();
+      const freshSpeech = this.continuousSpeechSinceCut > 0;
+      // continuousQuietCutSample already holds the minimums and the legal suffix; null means no cut.
+      const eligible = freshSpeech
+        && this.speechSamples >= this.minSpeechSamples
+        && cutSample !== null;
+      if (!eligible) {
+        // Merge: the cursor, the PCM and the utterance's speech count all stay for what follows.
+        const pendingSamples = this.sessionElapsedSamples - next;
+        this.emitEvent({
+          t: 'ev',
+          k: 'outcome',
+          n: pendingSamples,
+          r: freshSpeech ? 'below_minimums_merged' : 'no_speech_since_cut',
+          sm: this.speechSamples / 16,
+          tm: pendingSamples / 16,
+          es: previousState,
+        });
+        return;
+      }
+      this.continuousEmitRange(next, cutSample, 'endpoint', {
+        speechMs: this.speechSamples / 16,
+        silenceMs: this.continuousSilenceRunSamples / 16,
+      });
+      this.speechSamples = 0;
+      this.continuousSpeechSinceCut = 0;
+    },
+
+    // Adds one frame's raw PCM to the window ring. Windows are counted from session start, so any
+    // callback partition of the same PCM produces the same windows. A window is speech when any frame
+    // that contributes to it had speech evidence before the quiet override.
+    ingestPauseWindows(rawSamples, frameSamples, frameSpeech) {
+      const count = Math.min(frameSamples, rawSamples.length);
+      let index = 0;
+      while (index < count) {
+        const take = Math.min(PAUSE_WINDOW_SAMPLES - this.pauseWindowFill, count - index);
+        let sumSquares = this.pauseWindowSumSquares;
+        for (let sample = index; sample < index + take; sample += 1) {
+          sumSquares += rawSamples[sample] * rawSamples[sample];
+        }
+        this.pauseWindowSumSquares = sumSquares;
+        this.pauseWindowFill += take;
+        if (frameSpeech) this.pauseWindowSpeech = true;
+        index += take;
+        if (this.pauseWindowFill === PAUSE_WINDOW_SAMPLES) {
+          this.completePauseWindow();
+        }
+      }
+    },
+
+    // Completes one window: its dBFS goes into the ring (and the speech ring when speech), and the quiet
+    // threshold is recomputed. The threshold alone drives the per-frame quiet override.
+    completePauseWindow() {
+      const meanSquare = Math.max(
+        this.pauseWindowSumSquares / PAUSE_WINDOW_SAMPLES,
+        PAUSE_DB_CLAMP_MEAN_SQUARE,
+      );
+      const windowDb = 10 * Math.log10(meanSquare);
+      const slot = this.pauseWindowsCompleted % PAUSE_RING_WINDOW_COUNT;
+      this.pauseWindowDb[slot] = windowDb;
+      if (this.pauseWindowSpeech) {
+        this.pauseSpeechDb[this.pauseSpeechCount % PAUSE_SPEECH_RING_WINDOW_COUNT] = windowDb;
+        this.pauseSpeechCount += 1;
+      }
+      this.pauseWindowsCompleted += 1;
+      this.pauseQuietThresholdDb = this.computePauseQuietThresholdDb();
+      this.pauseWindowFill = 0;
+      this.pauseWindowSumSquares = 0;
+      this.pauseWindowSpeech = false;
+    },
+
+    // Floor is the 20th percentile of the window ring; speech level is the median of confirmed-speech
+    // windows. No quiet claim while warming up, with too few speech windows, or when the levels are
+    // less than 20 dB apart. Quiet means floor + 6 dB.
+    computePauseQuietThresholdDb() {
+      const completed = this.pauseWindowsCompleted;
+      if (completed < PAUSE_WARMUP_WINDOW_COUNT) return null;
+      const speechCount = Math.min(this.pauseSpeechCount, PAUSE_SPEECH_RING_WINDOW_COUNT);
+      if (speechCount < PAUSE_SPEECH_MIN_WINDOW_COUNT) return null;
+      const floorDb = pauseRingPercentileDb(
+        this.pauseWindowDb,
+        Math.min(completed, PAUSE_RING_WINDOW_COUNT),
+        PAUSE_FLOOR_PERCENTILE,
+      );
+      const speechDb = pauseRingPercentileDb(this.pauseSpeechDb, speechCount, 0.5);
+      if (speechDb - floorDb < PAUSE_MIN_SEPARATION_DB) return null;
+      return floorDb + PAUSE_QUIET_MARGIN_DB;
+    },
+
+    // Opens the utterance for the endpoint's startUtterance, or for the first speech frame with the
+    // endpoint machine off. Opening sends nothing; the cut is decided at finalize.
+    continuousOpenUtterance() {
+      this.continuousUtteranceOpen = true;
+    },
+
+    // Bounds pending PCM at the cap. Every forced cut is exactly MAX_DISK_RECOVERY_CHUNK_SAMPLES and
+    // drains until the pending span is below the cap. A forced cut resets the speech since the last cut,
+    // so the next ordinary cut needs fresh speech.
+    continuousApplyCap() {
+      if (!this.continuousTestPolicy) {
+        // Adaptive (HEAD ed297c2): a candidate below the cursor is rejected first. A forced cap clears
+        // the armed cut unconditionally, so no stale pause survives.
+        if (this.continuousCandidateStart !== null
+          && this.continuousCandidateStart < this.continuousNextUnsent) {
+          this.continuousRejectCandidate();
+        }
+        while (this.sessionElapsedSamples - this.continuousNextUnsent >= MAX_DISK_RECOVERY_CHUNK_SAMPLES) {
+          const next = this.continuousNextUnsent;
+          this.continuousEmitRange(next, next + MAX_DISK_RECOVERY_CHUNK_SAMPLES, 'forced_cap', {
+            speechMs: this.speechSamples / 16,
+          });
+          this.continuousClearCut();
+          if (this.continuousCandidateStart !== null
+            && this.continuousCandidateStart < this.continuousNextUnsent) {
+            this.continuousRejectCandidate();
+          }
+        }
+        return;
+      }
+      // Test: returns whether any cap chunk was emitted, so the caller can skip a same-frame finalize.
+      let emitted = false;
       while (this.sessionElapsedSamples - this.continuousNextUnsent >= MAX_DISK_RECOVERY_CHUNK_SAMPLES) {
         const next = this.continuousNextUnsent;
         this.continuousEmitRange(next, next + MAX_DISK_RECOVERY_CHUNK_SAMPLES, 'forced_cap', {
           speechMs: this.speechSamples / 16,
         });
-        // A forced cap clears the cut marker unconditionally, as Swift does, so no stale pause survives.
-        this.continuousClearCut();
-        if (this.continuousCandidateStart !== null
-          && this.continuousCandidateStart < this.continuousNextUnsent) {
-          this.continuousRejectCandidate();
-        }
+        this.continuousSpeechSinceCut = 0;
+        emitted = true;
       }
+      return emitted;
     },
 
-    continuousAdvance({ decision, previousState, frameStartSamples, frameSamples, output }) {
+    // Adaptive keeps HEAD (ed297c2): candidate, then armed cut, then cap last.
+    // Test: cap first, then the endpoint decision or, with the endpoint machine off, the speech and
+    // silence clock.
+    continuousAdvance({ decision, previousState, frameStartSamples, frameSamples, output, speech }) {
+      if (!this.continuousTestPolicy) {
+        if (this.endpointMachineEnabled) {
+          if (previousState === 'idle' && this.endpoint.state === 'onsetPending') {
+            this.continuousBeginCandidate(frameStartSamples);
+          } else if (previousState === 'onsetPending' && this.endpoint.state === 'idle'
+            && decision.type !== 'startUtterance') {
+            this.continuousRejectCandidate();
+          }
+          if (decision.type === 'startUtterance') {
+            this.continuousConfirmStart(frameStartSamples, frameSamples);
+          } else if (decision.type === 'finalizeUtterance') {
+            this.continuousArmCut(decision.kind, previousState);
+          }
+        } else if (output.isSpeech) {
+          // Endpoint machine off: the first resumed speech frame is the onset.
+          this.silenceSamples = 0;
+          if (!this.continuousUtteranceOpen) {
+            this.continuousConfirmStart(frameStartSamples, frameSamples);
+          }
+        } else {
+          this.silenceSamples += frameSamples;
+          if (this.continuousUtteranceOpen && this.silenceSamples >= this.silenceThresholdSamples) {
+            this.continuousArmCut('pause', this.endpoint.state);
+          }
+        }
+        this.continuousApplyCap();
+        return;
+      }
+      // A cap emission on this frame defers the finalize: the decision is dropped, as in Swift's
+      // continuousEmission == nil guards. The silence clock still counts the frame.
+      const capEmitted = this.continuousApplyCap();
       if (this.endpointMachineEnabled) {
-        if (previousState === 'idle' && this.endpoint.state === 'onsetPending') {
-          this.continuousBeginCandidate(frameStartSamples);
-        } else if (previousState === 'onsetPending' && this.endpoint.state === 'idle'
-          && decision.type !== 'startUtterance') {
-          this.continuousRejectCandidate();
-        }
         if (decision.type === 'startUtterance') {
-          this.continuousConfirmStart(frameStartSamples, frameSamples);
-        } else if (decision.type === 'finalizeUtterance') {
-          this.continuousArmCut(decision.kind, previousState);
+          this.continuousOpenUtterance();
+        } else if (decision.type === 'finalizeUtterance' && !capEmitted) {
+          this.continuousFinalizeUtterance(decision.kind, previousState);
         }
-      } else if (output.isSpeech) {
-        // Endpoint machine off: the first resumed speech frame is the onset.
+      } else if (speech) {
+        // Endpoint machine off: the first resumed speech frame opens the utterance.
         this.silenceSamples = 0;
-        if (!this.continuousUtteranceOpen) {
-          this.continuousConfirmStart(frameStartSamples, frameSamples);
-        }
+        this.continuousOpenUtterance();
       } else {
         this.silenceSamples += frameSamples;
-        if (this.continuousUtteranceOpen && this.silenceSamples >= this.silenceThresholdSamples) {
-          this.continuousArmCut('pause', this.endpoint.state);
+        if (this.continuousUtteranceOpen && this.silenceSamples >= this.silenceThresholdSamples && !capEmitted) {
+          this.continuousFinalizeUtterance('pause', this.endpoint.state);
         }
       }
-      this.continuousApplyCap();
     },
 
     // Stop drains the cursor to the writable end. WAV stops only count what is on disk.
@@ -899,10 +1117,18 @@ export function makeRecorderHarness({
         this.diskRecoveryEnabled ? 'disk_remainder' : 'flush',
         { stop: true },
       );
-      this.continuousClearCut();
-      this.continuousCandidateStart = null;
-      this.continuousUtteranceOpen = false;
-      this.silenceSamples = 0;
+      if (this.continuousTestPolicy) {
+        this.continuousUtteranceOpen = false;
+        this.continuousSpeechSinceCut = 0;
+        this.continuousSilenceRunSamples = 0;
+        this.silenceSamples = 0;
+      } else {
+        // Adaptive (HEAD ed297c2): flush clears the armed cut and the candidate.
+        this.continuousClearCut();
+        this.continuousCandidateStart = null;
+        this.continuousUtteranceOpen = false;
+        this.silenceSamples = 0;
+      }
     },
 
     clearDiskFlushAccumulator() {
@@ -1165,7 +1391,7 @@ export function makeRecorderHarness({
       if (this.isModelBacked()) {
         copyOptional(record, 'pr', this.latestSileroDecision?.rawProbability);
         copyOptional(record, 'pm', this.latestSileroDecision?.smoothedProbability);
-        if (this.effectiveVADSource === 'adaptive') {
+        if (this.isAdaptiveEvidenceSource()) {
           // Mirrors VADTelemetryFrame's adaptive fields. The shadow DSP output is present on
           // every Adaptive frame; the phase comes from the latest whisper subframe.
           const shadowFloorDb = this.adaptiveShadowOutput?.floorDb;
@@ -1551,17 +1777,28 @@ export function makeRecorderHarness({
       }
     },
 
+    // Test shares Adaptive's Silero + whisper evidence. Its fallback changes only the evidence source.
     isModelBacked() {
-      return this.effectiveVADSource === 'silero' || this.effectiveVADSource === 'adaptive';
+      return this.effectiveVADSource === 'silero'
+        || this.effectiveVADSource === 'adaptive'
+        || this.effectiveVADSource === 'test';
     },
 
+    // True while the whisper evidence path runs: requested Adaptive or Test, before any model fault.
+    isAdaptiveEvidenceSource() {
+      return this.effectiveVADSource === 'adaptive' || this.effectiveVADSource === 'test';
+    },
+
+    // Shared by Adaptive and Test: both sources use the whisper phase machine.
     adaptiveDecisionPending() {
-      return this.effectiveVADSource === 'adaptive'
+      return (this.effectiveVADSource === 'adaptive' || this.effectiveVADSource === 'test')
         && (this.adaptivePhase === 'candidate' || this.adaptivePhase === 'whisper');
     },
 
+    // Model fault: the evidence falls back to DSP. Test keeps its requested policy, clock and cursor.
     fallBackAdaptiveToDsp() {
-      this.effectiveVADSource = 'adaptive_fallback_dsp';
+      const testSource = this.effectiveVADSource === 'test';
+      this.effectiveVADSource = testSource ? 'test_fallback_dsp' : 'adaptive_fallback_dsp';
       this.whisperDetector.reset();
       this.adaptivePhase = 'idle';
       this.adaptiveStopCandidateAccepted = false;
@@ -1569,7 +1806,7 @@ export function makeRecorderHarness({
       this.latestSileroDecision = null;
       this.emitEvent({
         t: 'ev',
-        k: 'adaptive_fallback_dsp',
+        k: testSource ? 'test_model_error' : 'adaptive_fallback_dsp',
         r: 'model_fault',
         tm: this.sessionElapsedSamples / 16,
       });
@@ -1642,6 +1879,9 @@ export function makeRecorderHarness({
       sileroProbability = null,
       sileroProbabilities = [],
       adaptiveSubframes = null,
+      // Raw normalized PCM for this frame. Synthetic fixtures without it use constant amplitude at
+      // the frame's dB, so each window's mean square equals the frame's linear energy.
+      rawSamples = null,
     } = {}) {
       const frameSamples = Math.round(frameDuration * 16000);
       const frameStartSamples = this.sessionElapsedSamples;
@@ -1656,24 +1896,24 @@ export function makeRecorderHarness({
       }
       // A non-finite probability is a model fault. Adaptive falls back before this frame
       // is consumed, so the frame reaches the DSP gate exactly once.
-      if (this.effectiveVADSource === 'adaptive'
+      if (this.isAdaptiveEvidenceSource()
         && probabilities.some(probability => !Number.isFinite(probability))) {
         this.fallBackAdaptiveToDsp();
       }
       if (this.isModelBacked()) {
         this.latestSileroDecision = this.sileroEvidenceProcessor.consumeMany(probabilities);
       }
-      // Adaptive runs the DSP gate as a shadow first, as Swift does. It owns priming and floor
+      // Adaptive and Test run the DSP gate as a shadow first, as Swift does. It owns priming and floor
       // tracking, and its finite floor feeds the whisper detector. Its votes never reach the endpoint.
       let shadowOutput = null;
-      if (this.effectiveVADSource === 'adaptive') {
+      if (this.isAdaptiveEvidenceSource()) {
         shadowOutput = this.gate.process(frameDb, frameDuration, {
           highBandRatioDb,
           withinUtteranceContext: previousState === 'speechActive' || previousState === 'endPending',
         });
       }
       let adaptiveEvidence = null;
-      if (this.effectiveVADSource === 'adaptive') {
+      if (this.isAdaptiveEvidenceSource()) {
         adaptiveEvidence = this.processAdaptiveCallback({
           frameStartSamples,
           frameSamples,
@@ -1701,7 +1941,7 @@ export function makeRecorderHarness({
       // Silero bypasses the gate entirely.
       this.adaptiveShadowOutput = shadowOutput;
       const output = this.isModelBacked()
-        ? makeSileroOutput(this.effectiveVADSource === 'adaptive'
+        ? makeSileroOutput(this.isAdaptiveEvidenceSource()
           ? { evidence: adaptiveEvidence }
           : this.latestSileroDecision, shadowOutput?.floorDb ?? null)
         : this.gate.process(frameDb, frameDuration, {
@@ -2037,7 +2277,33 @@ export function makeRecorderHarness({
         endpointEvidence = qualification.evidence;
         qualificationState = qualification.state;
       }
-      if (output.isSpeech) this.speechSamples += frameSamples;
+      if (this.continuousTestPolicy) {
+        // Test only: the quiet reference ingests this frame's PCM before the decision, so the frame is
+        // part of the reference it is judged against. Window speech uses evidence before the override.
+        const pcm = rawSamples ?? new Float64Array(frameSamples).fill(10 ** (frameDb / 20));
+        const preOverrideSpeech = endpointEvidence === 'strong' || endpointEvidence === 'continuing';
+        this.ingestPauseWindows(pcm, frameSamples, preOverrideSpeech);
+        // Reliable quiet overrides non-strong evidence to silence. Strong speech always survives.
+        this.continuousQuietFrame = this.pauseQuietThresholdDb !== null
+          && frameDb <= this.pauseQuietThresholdDb
+          && endpointEvidence !== 'strong';
+        if (this.continuousQuietFrame) endpointEvidence = 'silence';
+      }
+      // Test counts speech and the trailing silence run from post-override evidence. Adaptive and the
+      // other sources keep HEAD's output.isSpeech.
+      const frameIsSpeech = this.continuousTestPolicy
+        ? endpointEvidence === 'strong' || endpointEvidence === 'continuing'
+        : output.isSpeech;
+      if (frameIsSpeech) this.speechSamples += frameSamples;
+      if (this.continuousTestPolicy) {
+        if (frameIsSpeech) {
+          this.continuousSpeechSinceCut += frameSamples;
+          this.continuousSilenceRunSamples = 0;
+        } else {
+          // Every non-speech frame extends the run since the last speech frame, ambiguous ones included.
+          this.continuousSilenceRunSamples += frameSamples;
+        }
+      }
       if (this.endpointMachineEnabled) {
         // Retention frames keep their vote (endpointEvidence is unchanged) but are excluded from
         // the trailing-silence run, so trim and stop cannot cut them.
@@ -2127,7 +2393,7 @@ export function makeRecorderHarness({
             frameDb,
             output.floorDb,
           );
-          if (this.effectiveVADSource === 'adaptive') {
+          if (this.isAdaptiveEvidenceSource()) {
             // Swift protects the candidate window right after appending the gap frame.
             this.protectAdaptiveDecisionWindow(frameStartSamples, frameStartSamples + frameSamples);
           }
@@ -2267,7 +2533,14 @@ export function makeRecorderHarness({
       }
 
       if (this.continuousCoverageEnabled) {
-        this.continuousAdvance({ decision, previousState, frameStartSamples, frameSamples, output });
+        this.continuousAdvance({
+          decision,
+          previousState,
+          frameStartSamples,
+          frameSamples,
+          output,
+          speech: frameIsSpeech,
+        });
       }
       const frameRecord = this.recordFrame(
         output,
