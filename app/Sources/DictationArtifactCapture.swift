@@ -102,30 +102,6 @@ final class DictationArtifactCapture: Sendable {
         }
     }
 
-    func appendUnified(_ message: UnifiedStreamServerMessage) {
-        switch message {
-        case .interim(let value):
-            append(.response(["type": "interim", "text": value.transcription,
-                              "segment_index": value.segmentIndex, "start_s": value.startS,
-                              "audio_end_s": value.audioEndS]))
-        case .finalSegment(let value):
-            var fields = segmentFields(value)
-            fields["type"] = "final_segment"
-            append(.response(fields))
-        case .final(let value):
-            append(.response(["type": "final", "text": value.transcription,
-                              "reason": value.reason, "segments": value.segments.map(segmentFields)]))
-        default:
-            break
-        }
-    }
-
-    private func segmentFields(_ value: UnifiedStreamFinalSegment) -> [String: Any] {
-        ["text": value.transcription, "segment_index": value.segmentIndex,
-         "start_s": value.startS, "end_s": value.endS, "emitted_at_s": value.emittedAtS,
-         "reason": value.reason]
-    }
-
     func finish(audio: URL, outcome: Store.Outcome, endedAt: Date) {
         finish(audio: Store.shared.pinFinalizedSource(at: audio), outcome: outcome, endedAt: endedAt)
     }

@@ -328,8 +328,6 @@ struct SharedConfig {
 
         static let dictationModeKey = "dictationMode"
         static let dictationModeDefault: DictationMode = .batch
-        static let unifiedStreamServerBaseURLKey = "unifiedStreamServerBaseURL"
-        static let unifiedStreamServerBaseURLDefault = ""
 
         // MARK: - Audio Measurement
 
@@ -817,10 +815,25 @@ struct SharedConfig {
 
     // MARK: - Dictation Mode
 
+    /// User-facing dictation modes. Raw values are persisted in the App Group
+    /// under `dictationModeKey`, so they must not change:
+    /// - `.batch` is shown as "Full" (whole recording, one upload).
+    /// - `.stream` is shown as "Chunked" (pause-bounded chunk uploads).
+    /// - `.unifiedStream` is shown as "Stream" (continuous audio to `/stream`).
+    /// Unknown or obsolete raw values fall back to `.batch` in `dictationMode()`.
     enum DictationMode: String, CaseIterable {
         case batch
         case stream
         case unifiedStream
+
+        /// Picker label for this mode.
+        var displayName: String {
+            switch self {
+            case .batch: return "Full"
+            case .stream: return "Chunked"
+            case .unifiedStream: return "Stream"
+            }
+        }
     }
 
     let servers: [String]
@@ -870,15 +883,6 @@ struct SharedConfig {
             return Defaults.dictationModeDefault
         }
         return DictationMode(rawValue: raw) ?? Defaults.dictationModeDefault
-    }
-
-    /// Reads the optional base URL for the experimental unified stream server.
-    static func unifiedStreamServerBaseURL() -> String {
-        guard let defaults = UserDefaults(suiteName: Defaults.appGroupId) else {
-            return Defaults.unifiedStreamServerBaseURLDefault
-        }
-        return defaults.string(forKey: Defaults.unifiedStreamServerBaseURLKey)
-            ?? Defaults.unifiedStreamServerBaseURLDefault
     }
 
     /// Reads the auto-capitalization enabled flag from the App Group.

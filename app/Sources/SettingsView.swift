@@ -194,9 +194,9 @@ struct SettingsView: View {
     private var dictationSection: some View {
         Section {
             Picker("Mode", selection: $settings.dictationMode) {
-                Text("Batch (full recording)").tag(SharedConfig.DictationMode.batch)
-                Text("Stream (live)").tag(SharedConfig.DictationMode.stream)
-                Text("Unified stream · experimental").tag(SharedConfig.DictationMode.unifiedStream)
+                ForEach(SharedConfig.DictationMode.allCases, id: \.self) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
             }
             .pickerStyle(.segmented)
 
@@ -204,31 +204,15 @@ struct SettingsView: View {
                 NavigationLink("Streaming") {
                     ChunkSplitterSettingsView()
                 }
-            } else if settings.dictationMode == .unifiedStream {
-                TextField("Unified server base URL", text: $settings.unifiedStreamServerBaseURL)
-                    .textContentType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                    .keyboardType(.URL)
-
-                if settings.unifiedStreamServerBaseURL
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .isEmpty {
-                    Label(
-                        "Set the unified server URL before using this mode.",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
-                }
             }
         } header: {
             Text("Dictation")
         } footer: {
             Text(
-                "Batch records the whole clip then transcribes (most reliable). "
-                    + "Stream transcribes live as you pause — faster feedback, "
-                    + "needs a stable connection. Streaming settings only affect Stream mode."
+                "Full records the whole clip, then transcribes it (most reliable). "
+                    + "Chunked transcribes each pause-bounded chunk as you speak. "
+                    + "Stream sends continuous audio, including silence, to the live server "
+                    + "and needs a stable connection. Streaming settings only affect Chunked mode."
             )
         }
     }

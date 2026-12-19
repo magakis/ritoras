@@ -56,6 +56,42 @@ enum StreamChunkResultKind: Equatable, Sendable {
     case final
 }
 
+/// How `/stream` partial text is folded into the live display text.
+enum StreamPartialMode: Equatable, Sendable {
+    /// Chunked: each partial is appended as-is with a space separator.
+    case chunked
+    /// Continuous Stream: each partial is an incremental delta. Empty or
+    /// whitespace-only deltas do not change the display. Nonempty deltas are
+    /// trimmed and appended once.
+    case continuousDeltas
+}
+
+/// Live display text for one `/stream` socket. The final transcript is never
+/// merged into this text; it is returned separately from `receiveMessages`.
+struct StreamPartialAccumulator {
+    let mode: StreamPartialMode
+    private(set) var text = ""
+
+    init(mode: StreamPartialMode) {
+        self.mode = mode
+    }
+
+    /// Folds one partial into the display text.
+    /// - Returns: `true` when the display text should be published.
+    mutating func consume(_ partial: String) -> Bool {
+        switch mode {
+        case .chunked:
+            text = text.isEmpty ? partial : text + " " + partial
+            return true
+        case .continuousDeltas:
+            let delta = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !delta.isEmpty else { return false }
+            text = text.isEmpty ? delta : text + " " + delta
+            return true
+        }
+    }
+}
+
 enum WhisperStreamTransportError: Error {
     case dead
     case notReady
@@ -847,12 +883,16 @@ actor WhisperStreamClient {
     /// On a `final` message the full, normalized transcription is returned.
     /// An `error` frame causes the method to throw `WhisperError.httpError`.
     ///
-    /// - Parameter onPartial: Closure invoked on every partial result.
+    /// - Parameter onPartial: Closure invoked with the live display text on
+    ///   each partial that changes it (see `partialMode`).
     ///   Called from the receive loop's async context; the caller should
     ///   marshal to `MainActor` if UI updates are needed.
     /// - Parameter onChunkResult: Optional closure invoked with the server's
     ///   chunk ID, result kind, and transcription for each partial or final result that includes an ID.
-    /// - Returns: The final, normalized transcription.
+    ///   Empty ACKs with an ID are still reported.
+    /// - Parameter partialMode: How partial text builds the display text.
+    ///   Defaults to `.chunked`, which keeps the existing Chunked behavior.
+    /// - Returns: The final, normalized transcription. It is never merged with partials.
     /// - Throws: `WhisperError.timeout` if `streamFinalTimeout` elapses
     ///   without receiving `final`.
     /// - Throws: `WhisperError.httpError` if the server returns an error frame.
@@ -860,7 +900,8 @@ actor WhisperStreamClient {
     /// - Throws: `WhisperError.networkError` on transport failure.
     func receiveMessages(
         onPartial: @escaping @Sendable (String) -> Void,
-        onChunkResult: (@Sendable (UInt32, StreamChunkResultKind, String) async -> Void)? = nil
+        onChunkResult: (@Sendable (UInt32, StreamChunkResultKind, String) async -> Void)? = nil,
+        partialMode: StreamPartialMode = .chunked
     ) async throws -> String {
         let connection = try activeConnection()
         do {
@@ -868,7 +909,8 @@ actor WhisperStreamClient {
                 task: connection.task,
                 generation: connection.generation,
                 onPartial: onPartial,
-                onChunkResult: onChunkResult)
+                onChunkResult: onChunkResult,
+                partialMode: partialMode)
             guard isReadyConnection(connection.task, generation: connection.generation) else {
                 throw WhisperStreamTransportError.superseded
             }
@@ -896,14 +938,15 @@ actor WhisperStreamClient {
         task: URLSessionWebSocketTask,
         generation: UInt64,
         onPartial: @escaping @Sendable (String) -> Void,
-        onChunkResult: (@Sendable (UInt32, StreamChunkResultKind, String) async -> Void)?
+        onChunkResult: (@Sendable (UInt32, StreamChunkResultKind, String) async -> Void)?,
+        partialMode: StreamPartialMode
     ) async throws -> String {
         return try await withThrowingTaskGroup(of: String.self) { group in
 
             // Receive loop
             group.addTask {
                 do {
-                    var accumulated = ""
+                    var partialAccumulator = StreamPartialAccumulator(mode: partialMode)
 
                     while true {
                         let message = try await task.receive()
@@ -942,19 +985,20 @@ actor WhisperStreamClient {
                                     } else {
                                         FileLogger.shared.debug(.network, "Received partial without chunk ID")
                                     }
-                                    accumulated = accumulated.isEmpty
-                                        ? msg.transcription
-                                        : accumulated + " " + msg.transcription
+                                    let shouldPublish = partialAccumulator.consume(msg.transcription)
                                     FileLogger.shared.debug(.network, "Received partial",
-                                                            payload: ["preview": String(accumulated.prefix(60)),
-                                                                      "length": accumulated.count,
-                                                                      "chunkId": msg.chunk_id as Any])
-                                    guard await self.publishPartial(
-                                        accumulated,
-                                        using: onPartial,
-                                        from: task,
-                                        generation: generation) else {
-                                        throw WhisperStreamTransportError.superseded
+                                                            payload: ["preview": String(partialAccumulator.text.prefix(60)),
+                                                                      "length": partialAccumulator.text.count,
+                                                                      "chunkId": msg.chunk_id as Any,
+                                                                      "published": shouldPublish])
+                                    if shouldPublish {
+                                        guard await self.publishPartial(
+                                            partialAccumulator.text,
+                                            using: onPartial,
+                                            from: task,
+                                            generation: generation) else {
+                                            throw WhisperStreamTransportError.superseded
+                                        }
                                     }
 
                                 case "final":

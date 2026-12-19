@@ -95,124 +95,65 @@ private func remainingStopBudgetNanoseconds(until deadlineUptimeNanoseconds: UIn
     return deadlineUptimeNanoseconds > now ? deadlineUptimeNanoseconds - now : 0
 }
 
-/// Coalesces continuous PCM buffers on a serial queue and sends completed
-/// frames in order through one bounded async consumer.
-private final class UnifiedStreamAudioPipeline: @unchecked Sendable {
-    private enum PipelineError: LocalizedError {
-        case sendBufferOverflow
-
-        var errorDescription: String? {
-            "Unified streaming audio send buffer filled before it could drain."
-        }
+/// Turns continuous Stream PCM into numbered frames and appends them to the
+/// send queue. Wraps `UnifiedFrameSession`, and counts frames that are queued
+/// or in flight so the session's 64-frame bound covers the whole pipeline.
+/// Marked @unchecked Sendable because all state is serialized via NSLock.
+final class ContinuousFrameProducer: @unchecked Sendable {
+    enum Failure: Equatable {
+        case frameRejected(UnifiedFrameSession.Rejection)
+        /// The send queue is no longer accepting audio (recording ended or cancelled).
+        case queueInactive
     }
 
-    /// Eight queued mic frames, one mic remainder, and the stop tail fit.
-    private static let maximumBufferedFrames = 12
-    private static let maximumMicrophoneBufferedFrames = 8
+    private let lock = NSLock()
+    private var session = UnifiedFrameSession()
+    private var outstandingFrames = 0
+    private let queue: ChunkSendQueue
 
-    private let queue = DispatchQueue(label: "com.ritoras.unified-stream-audio")
-    private let continuation: AsyncStream<[Float]>.Continuation
-    private let senderTask: Task<Void, Error>
-    private var coalescer = UnifiedFrameCoalescer()
-    private var isAcceptingAudio = true
-    private var isFinished = false
-    private var didOverflow = false
-    private var isAppendingStopTail = false
-
-    init(client: UnifiedStreamClient) {
-        let (frames, continuation) = AsyncStream<[Float]>.makeStream(
-            bufferingPolicy: .bufferingOldest(Self.maximumBufferedFrames))
-        self.continuation = continuation
-        senderTask = Task {
-            for await frame in frames {
-                try Task.checkCancellation()
-                try await client.sendAudio(samples: frame)
-            }
-        }
+    init(queue: ChunkSendQueue) {
+        self.queue = queue
     }
 
-    func append(_ samples: [Float]) {
-        queue.async { [self] in
-            guard isAcceptingAudio, !isFinished else { return }
-            enqueue(coalescer.append(samples))
-        }
+    /// Appends one converted buffer. Returns a failure once the producer stops accepting audio.
+    func append(_ samples: [Float]) -> Failure? {
+        lock.lock(); defer { lock.unlock() }
+        return apply(session.append(samples, queuedFrameCount: outstandingFrames))
     }
 
-    func appendStopTail(_ samples: [Float]) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            queue.async { [self] in
-                defer { continuation.resume() }
-                guard isAcceptingAudio, !isFinished else { return }
-                if let microphoneRemainder = coalescer.flush() {
-                    enqueue([microphoneRemainder])
+    /// Emits the remainder exactly once. A repeated call returns no frames.
+    func finish() -> Failure? {
+        lock.lock(); defer { lock.unlock() }
+        return apply(session.finish(queuedFrameCount: outstandingFrames))
+    }
+
+    /// Discards pending samples and rejects later appends. Frames already in
+    /// the send queue are cleared by the caller.
+    func abort() {
+        lock.lock(); defer { lock.unlock() }
+        session.abort()
+        outstandingFrames = 0
+    }
+
+    /// Called by the consumer after a frame has been sent successfully.
+    func markSent() {
+        lock.lock(); defer { lock.unlock() }
+        outstandingFrames = max(0, outstandingFrames - 1)
+    }
+
+    private func apply(_ outcome: UnifiedFrameSession.Outcome) -> Failure? {
+        switch outcome {
+        case .rejected(let rejection):
+            return .frameRejected(rejection)
+        case .frames(let frames):
+            for frame in frames {
+                guard queue.enqueue(id: frame.id, samples: frame.samples) else {
+                    return .queueInactive
                 }
-                guard isAcceptingAudio else { return }
-                isAppendingStopTail = true
-                enqueue(coalescer.append(samples), isStopTail: true)
+                outstandingFrames += 1
             }
+            return nil
         }
-    }
-
-    func finish() async throws {
-        let overflowed = await withCheckedContinuation { continuation in
-            queue.async { [self] in
-                if !isFinished {
-                    let remainder = coalescer.flush()
-                    if isAcceptingAudio, let remainder {
-                        enqueue([remainder], isStopTail: isAppendingStopTail)
-                    }
-                    isFinished = true
-                    isAcceptingAudio = false
-                    self.continuation.finish()
-                }
-                continuation.resume(returning: didOverflow)
-            }
-        }
-
-        try await senderTask.value
-        if overflowed {
-            throw PipelineError.sendBufferOverflow
-        }
-    }
-
-    func cancel() {
-        senderTask.cancel()
-        queue.async { [self] in
-            isAcceptingAudio = false
-            isFinished = true
-            continuation.finish()
-        }
-    }
-
-    private func enqueue(_ frames: [[Float]], isStopTail: Bool = false) {
-        for frame in frames {
-            switch continuation.yield(frame) {
-            case .enqueued(let remaining):
-                // `remaining` is free slots: occupancy = maximumBufferedFrames - remaining.
-                let bufferedFrames = Self.maximumBufferedFrames - remaining
-                if !isStopTail, bufferedFrames > Self.maximumMicrophoneBufferedFrames {
-                    handleOverflow(isStopTail: false)
-                    return
-                }
-                break
-            case .dropped(_), .terminated:
-                handleOverflow(isStopTail: isStopTail)
-                return
-            @unknown default:
-                handleOverflow(isStopTail: isStopTail)
-                return
-            }
-        }
-    }
-
-    private func handleOverflow(isStopTail: Bool) {
-        guard !isStopTail else {
-            coalescer = UnifiedFrameCoalescer()
-            return
-        }
-        didOverflow = true
-        isAcceptingAudio = false
-        continuation.finish()
     }
 }
 
@@ -356,7 +297,15 @@ final class DictationViewModel: ObservableObject {
     private(set) var activeID: UUID?
     private var loggedDictationEndIDs: Set<UUID> = []
     private var activeDictationMode: SharedConfig.DictationMode?
-    private var unifiedStopRequestedSessionID: UUID?
+    /// Stream only: frames the continuous PCM path appends to the send queue. Nil in other modes.
+    private var continuousFrameProducer: ContinuousFrameProducer?
+    /// Session whose consumer has attempted an audio send. Stream never reconnects
+    /// after this point, because audio on the old socket cannot be replayed.
+    private var continuousAudioAttemptedSessionID: UUID?
+    /// True for both live transports (Chunked and Stream); Full (batch) is false.
+    var activeModeIsLiveStream: Bool {
+        activeDictationMode == .stream || activeDictationMode == .unifiedStream
+    }
     private var stopInFlightSessionID: UUID?
     private var stopFinalizationReadySessionIDs: Set<UUID> = []
     private var stopFinalizationReadyWaiters: [UUID: [CheckedContinuation<Bool, Never>]] = [:]
@@ -385,17 +334,8 @@ final class DictationViewModel: ObservableObject {
 
     private var streamRecorder: StreamingAudioRecorder?
     private var streamClient: WhisperStreamClient?
-    private var unifiedStreamClient: UnifiedStreamClient?
-    private var unifiedStreamAudioPipeline: UnifiedStreamAudioPipeline?
-    private var unifiedStreamEventTask: Task<Void, Never>?
-    private static let unifiedConnectTimeout: TimeInterval = 20
-    private static let unifiedFinalWaitTimeout: TimeInterval = 30
     /// Bounds initial candidate attempts; reconnects keep the client's 32s default.
     private static let streamConnectAttemptTimeout: TimeInterval = 3
-    /// Server profile parakeet-unified.json has right_context_s = 1.04 s;
-    /// parakeet_unified_engine.py settles at max(final_tail_padding_s 1.0,
-    /// refine_margin_s 1.5) = 1.5 s.
-    private static let unifiedStopTailDuration: TimeInterval = 1.5
     private var finalRecordingToken: String?
     private var chunkAudioStore: ChunkAudioStore?
     // One fresh-server-session recovery attempt bounds each dictation's reconnect budget.
@@ -1183,22 +1123,6 @@ final class DictationViewModel: ObservableObject {
             && SharedConfig.pendingDictationCancel()?.id != id
     }
 
-    private func canStartUnifiedStreamSession(_ id: UUID) -> Bool {
-        canContinueSession(id)
-            && activeDictationMode == .unifiedStream
-            && unifiedStopRequestedSessionID != id
-            && phase == .connecting
-    }
-
-    private func canContinueUnifiedSessionAfterAwait(_ id: UUID) async -> Bool {
-        guard activeID == id, activeDictationMode == .unifiedStream else { return false }
-        guard canContinueSession(id) else {
-            await cancel(expectedID: id)
-            return false
-        }
-        return true
-    }
-
     private func canAttemptStreamConnection(
         sessionID: UUID,
         recorder: StreamingAudioRecorder
@@ -1458,9 +1382,7 @@ final class DictationViewModel: ObservableObject {
             transcriptionTask = nil
             streamClient = nil
             streamRecorder = nil
-            unifiedStreamClient = nil
-            unifiedStreamAudioPipeline = nil
-            unifiedStreamEventTask = nil
+            continuousFrameProducer = nil
         }
         streamConnectGraceSessionID = nil
         SharedConfig.clearPendingDictationCancel(exceptSessionID: id)
@@ -1489,7 +1411,6 @@ final class DictationViewModel: ObservableObject {
                 artifactCaptures.removeValue(forKey: id)?.discard()
             }
         }
-        unifiedStopRequestedSessionID = nil
         streamReconnectAttemptedSessionID = nil
         finalRecordingToken = nil
         earlyCancelledSessionID = nil
@@ -1522,57 +1443,44 @@ final class DictationViewModel: ObservableObject {
             "id": id.uuidString
         ], session: .init(id: id))
 
-        let unifiedServerBaseURL = mode == .unifiedStream
-            ? SharedConfig.unifiedStreamServerBaseURL()
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            : ""
-        if mode == .unifiedStream {
-            guard !unifiedServerBaseURL.isEmpty else {
-                FileLogger.shared.info(.transcription,
-                                       "unified stream mode rejected — server URL not configured", session: .init(id: id))
-                phase = .error(
-                    "Set the unified server URL in Settings → Dictation before using this mode.")
-                return
-            }
-        }
+        // Chunked (.stream) and Stream (.unifiedStream) share the live transport.
+        // AAC is Chunked-only; Stream always sends float32 PCM.
         let streamAacEnabled = mode == .stream ? SharedConfig.streamAacEnabled() : false
         let streamAacSourceSampleRate = mode == .stream
             ? SharedConfig.streamAacSourceSampleRate()
             : SharedConfig.Defaults.streamAacSourceSampleRateDefault
 
-        if mode != .unifiedStream {
-            // Selection runs while microphone permission and recording setup proceed.
-            let probeConfig = SharedConfig.load()
-            serverSelectionTask = Task { [weak self] in
-                let selection: ServerSelectionResult
-                if mode == .stream {
-                    selection = await WhisperClient.selectStreamServer(servers: probeConfig.servers)
-                } else {
-                    let selected = await WhisperClient.selectFirstHealthyServer(servers: probeConfig.servers)
-                    selection = ServerSelectionResult(
-                        server: selected,
-                        modelLoaded: nil,
-                        usedPinnedServerPreflight: false
-                    )
-                }
-                await MainActor.run {
-                    guard let self, self.activeID == id else { return }
-                    self.setPinnedServer(selection.server, for: id)
-                }
-                return selection
+        // Selection runs while microphone permission and recording setup proceed.
+        let probeConfig = SharedConfig.load()
+        serverSelectionTask = Task { [weak self] in
+            let selection: ServerSelectionResult
+            if mode == .batch {
+                let selected = await WhisperClient.selectFirstHealthyServer(servers: probeConfig.servers)
+                selection = ServerSelectionResult(
+                    server: selected,
+                    modelLoaded: nil,
+                    usedPinnedServerPreflight: false
+                )
+            } else {
+                selection = await WhisperClient.selectStreamServer(servers: probeConfig.servers)
             }
+            await MainActor.run {
+                guard let self, self.activeID == id else { return }
+                self.setPinnedServer(selection.server, for: id)
+            }
+            return selection
+        }
 
-            // Fire-and-forget model warm-up: batch mode only connects to the server
-            // AFTER recording stops, so pre-load the engine now — the ~5 s load
-            // overlaps with the user's speech. Stream mode already loads at WS connect.
-            if mode != .stream {
-                let selectionTask = serverSelectionTask
-                Task.detached(priority: .utility) {
-                    guard let selection = await selectionTask?.value,
-                          let selected = selection.server,
-                          !selected.isEmpty else { return }
-                    await WhisperClient.warmup(serverURL: selected)
-                }
+        // Fire-and-forget model warm-up: batch mode only connects to the server
+        // AFTER recording stops, so pre-load the engine now — the ~5 s load
+        // overlaps with the user's speech. Live modes already load at WS connect.
+        if mode == .batch {
+            let selectionTask = serverSelectionTask
+            Task.detached(priority: .utility) {
+                guard let selection = await selectionTask?.value,
+                      let selected = selection.server,
+                      !selected.isEmpty else { return }
+                await WhisperClient.warmup(serverURL: selected)
             }
         }
 
@@ -1582,11 +1490,11 @@ final class DictationViewModel: ObservableObject {
             modeName = "batch"
             activeModeLabel = "BATCH"
         case .stream:
+            modeName = "chunked"
+            activeModeLabel = "CHUNKED"
+        case .unifiedStream:
             modeName = "stream"
             activeModeLabel = "STREAM"
-        case .unifiedStream:
-            modeName = "unified_stream"
-            activeModeLabel = "UNIFIED STREAM"
         }
         FileLogger.shared.info(.transcription, "dictation start", payload: [
             "id": id.uuidString,
@@ -1625,8 +1533,7 @@ final class DictationViewModel: ObservableObject {
 
         switch mode {
         case .unifiedStream:
-            await beginUnifiedStreamSession(id: id, baseURL: unifiedServerBaseURL)
-            startedRecorder = activeID == id && phase == .recording
+            startedRecorder = await startContinuousStreamSession(id: id)
 
         case .batch:
             let newRecorder = AudioRecorder()
@@ -1801,157 +1708,136 @@ final class DictationViewModel: ObservableObject {
         }
     }
 
-    private func beginUnifiedStreamSession(id: UUID, baseURL: String) async {
-        guard canStartUnifiedStreamSession(id) else { return }
-        let config = SharedConfig.load()
-        let capture = artifactCaptures[id]
-        guard let client = UnifiedStreamClient(baseURL: baseURL, apiKey: config.apiKey, onTranscriptEvent: {
-            capture?.appendUnified($0)
-        }) else {
-            FileLogger.shared.error(.network, "Unified stream URL is invalid", session: .init(id: id))
-            phase = .error(
-                "Enter a valid HTTP or HTTPS unified server base URL in Settings → Dictation.")
-            return
-        }
+    /// Stream start: PCM only, fed by the continuous buffer tap. Skips the Chunked
+    /// splitter, VAD, AAC and review bookkeeping. Returns true once the recorder runs.
+    private func startContinuousStreamSession(id: UUID) async -> Bool {
+        FileLogger.shared.info(.transcription, "start mode: stream", session: .init(id: id))
 
-        unifiedStreamClient = client
-        startUnifiedStreamEventTask(client: client, sessionID: id)
-        do {
-            try await client.connect(timeout: Self.unifiedConnectTimeout)
-        } catch {
-            if await shouldAbortStartingSession(id) {
-                await client.disconnect()
-                return
-            }
-            guard canStartUnifiedStreamSession(id) else {
-                await client.disconnect()
-                return
-            }
-            unifiedStreamEventTask?.cancel()
-            unifiedStreamEventTask = nil
-            unifiedStreamClient = nil
-            await client.disconnect()
-            guard canContinueSession(id) else { return }
-            let message = "Could not connect to the unified streaming server. "
-                + "Check the URL and confirm the experimental server is running. "
-                + error.localizedDescription
-            FileLogger.shared.error(.network, "Unified stream connection failed", payload: [
-                "jobId": id.uuidString,
-                "error": error.localizedDescription
-            ], session: .init(id: id))
-            phase = .error(message)
-            return
+        streamConnectTask?.cancel()
+        streamConnectTask = nil
+        chunkConsumerTask?.cancel()
+        chunkConsumerTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        if let oldClient = streamClient {
+            await oldClient.disconnect()
         }
+        if await shouldAbortStartingSession(id) { return false }
+        streamClient = nil
 
-        if await shouldAbortStartingSession(id) {
-            await client.disconnect()
-            return
-        }
-        guard canStartUnifiedStreamSession(id) else {
-            await client.disconnect()
-            return
-        }
+        livePartial = ""
+        chunkFinalTexts.removeAll()
+        chunkFinalResultKinds.removeAll()
+        chunkSendQueue.resetForNewRecording()
+        chunkSendQueue.setRecordingActive(true)
 
+        let producer = ContinuousFrameProducer(queue: chunkSendQueue)
+        continuousFrameProducer = producer
         let recorder = StreamingAudioRecorder()
-        let audioPipeline = UnifiedStreamAudioPipeline(client: client)
         streamRecorder = recorder
-        unifiedStreamAudioPipeline = audioPipeline
+        let capture = artifactCaptures[id]
+        let servers = SharedConfig.load().servers
+
         do {
             try await recorder.start(
                 fileURL: RecordingStore.shared.streamWavURL(for: id),
                 sessionID: id,
-                onChunk: { chunkID, samples in capture?.appendChunk(chunkID, samples: samples) },
-                onContinuousBuffer: { _, samples in
-                    audioPipeline.append(samples)
+                onChunk: { _, _ in },
+                onContinuousBuffer: { [weak self] _, samples in
+                    guard let failure = producer.append(samples) else { return }
+                    Task { @MainActor in
+                        self?.handleContinuousFramingFailure(id: id, producer: producer, failure: failure)
+                    }
                 },
-                telemetry: StreamingChunkSplitterTelemetry(writer: nil, capture: capture),
-                onRecordingWriteFailure: { capture?.recordProducerFailure() })
+                onRecordingWriteFailure: { capture?.recordProducerFailure() }
+            )
+            if await shouldAbortStartingSession(id) {
+                continuousFrameProducer = nil
+                producer.abort()
+                await recorder.stop(recoverDiskRemainder: false, sessionID: id)
+                return false
+            }
+            FileLogger.shared.info(.audio, "Stream: recorder started", session: .init(id: id))
+            recordingStartTime = Date()
+            streamConnectionNotice = "Connecting to a streaming server…"
+
+            streamConnectTask = Task { [weak self] in
+                await self?.runStreamConnectLoop(
+                    sessionID: id,
+                    recorder: recorder,
+                    servers: servers,
+                    aacEnabled: false,
+                    aacSourceSampleRate: SharedConfig.Defaults.streamAacSourceSampleRateDefault)
+            }
+            UIApplication.shared.isIdleTimerDisabled = true
+            return true
         } catch {
+            continuousFrameProducer = nil
+            producer.abort()
             if await shouldAbortStartingSession(id) {
                 await recorder.stop(recoverDiskRemainder: false, sessionID: id)
-                return
+                return false
             }
-            guard canContinueSession(id), activeDictationMode == .unifiedStream else { return }
-            guard unifiedStopRequestedSessionID != id else { return }
-            FileLogger.shared.error(.audio, "Unified stream recorder start failed", payload: [
-                "jobId": id.uuidString,
-                "error": error.localizedDescription
-            ], session: .init(id: id))
-            unifiedStreamEventTask?.cancel()
-            unifiedStreamEventTask = nil
-            unifiedStreamAudioPipeline = nil
+            serverSelectionTask?.cancel()
+            serverSelectionTask = nil
+            FileLogger.shared.error(.transcription, "Stream start error",
+                                    payload: ["error": error.localizedDescription], session: .init(id: id))
+            chunkSendQueue.clearAll()
+            await streamClient?.disconnect()
+            receiveTask?.cancel()
+            receiveTask = nil
+            streamClient = nil
             streamRecorder = nil
-            unifiedStreamClient = nil
-            audioPipeline.cancel()
-            await client.disconnect()
-            guard canContinueSession(id) else { return }
-            phase = .error(
-                "Could not start microphone recording for unified streaming. "
-                    + error.localizedDescription)
-            return
-        }
-
-        if await shouldAbortStartingSession(id) {
-            await recorder.stop(recoverDiskRemainder: false, sessionID: id)
-            return
-        }
-        guard canStartUnifiedStreamSession(id) else { return }
-        FileLogger.shared.info(.audio, "Unified stream recorder started", session: .init(id: id))
-        recordingStartTime = Date()
-        phase = .recording
-        UIApplication.shared.isIdleTimerDisabled = true
-    }
-
-    private func startUnifiedStreamEventTask(
-        client: UnifiedStreamClient,
-        sessionID: UUID
-    ) {
-        unifiedStreamEventTask?.cancel()
-        unifiedStreamEventTask = Task { [weak self] in
-            let events = await client.events()
-            var didSurfaceFailure = false
-            for await event in events {
-                guard !Task.isCancelled else { return }
-                switch event {
-                case .interim(_), .finalSegment(_), .final(_):
-                    let snapshot = await client.transcriptSnapshot()
-                    guard !Task.isCancelled,
-                          let self,
-                          self.activeID == sessionID,
-                          self.activeDictationMode == .unifiedStream else { return }
-                    self.livePartial = snapshot.displayText
-                    if !snapshot.displayText.isEmpty {
-                        self.transcriptionDeliveredThisSession = true
-                    }
-                case .error(let message):
-                    guard let self else { return }
-                    self.surfaceUnifiedStreamFailure(
-                        sessionID: sessionID,
-                        message: message)
-                    didSurfaceFailure = true
-                case .deadSocket:
-                    guard !didSurfaceFailure, let self else { continue }
-                    self.surfaceUnifiedStreamFailure(
-                        sessionID: sessionID,
-                        message: UnifiedStreamClientError.deadSocket.localizedDescription)
-                    didSurfaceFailure = true
-                case .connectionState(_), .pong, .cancelled, .unknownMessage(_):
-                    break
-                }
+            DispatchQueue.global(qos: .utility).async {
+                AudioSession.deactivate()
             }
+            phase = .error(error.localizedDescription)
+            return false
         }
     }
 
-    private func surfaceUnifiedStreamFailure(sessionID: UUID, message: String) {
-        guard activeID == sessionID,
-              activeDictationMode == .unifiedStream,
-              phase == .recording || phase == .transcribing else { return }
-        activeModeLabel = "UNIFIED · CONNECTION LOST"
-        fallbackNotice = "Unified stream connection lost. Stop to keep the transcript received so far."
-        FileLogger.shared.warn(.network, "Unified stream transport failed; no reconnect will be attempted", payload: [
-            "jobId": sessionID.uuidString,
-            "error": String(message.prefix(160))
-        ], session: .init(id: sessionID))
+    /// Stream: the frame session rejected continuous audio. Ends the recording, tears
+    /// down the transport without END, then hands the saved audio to the terminal
+    /// stream failure path, once per session.
+    private func handleContinuousFramingFailure(
+        id: UUID,
+        producer: ContinuousFrameProducer,
+        failure: ContinuousFrameProducer.Failure
+    ) {
+        guard continuousFrameProducer === producer, activeID == id else { return }
+        continuousFrameProducer = nil
+        producer.abort()
+        chunkSendQueue.clearAll()
+        let recorder = streamRecorder
+        let client = streamClient
+        let message = failure == .frameRejected(.queueOverflow)
+            ? "Streaming audio backed up before the server accepted it."
+            : "Streaming audio stopped unexpectedly."
+        FileLogger.shared.warn(.audio, "Stream: continuous framing rejected",
+                               payload: ["failure": String(describing: failure)], session: .init(id: id))
+        // Synchronous teardown. Clearing streamRecorder makes canAttemptStreamConnection
+        // refuse any connect that is still in flight, and .transcribing blocks a second stop.
+        phase = .transcribing
+        streamConnectTask?.cancel()
+        streamConnectTask = nil
+        chunkConsumerTask?.cancel()
+        chunkConsumerTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        streamReceiveTasksBySessionID[id]?.cancel()
+        streamReceiveTasksBySessionID[id] = nil
+        streamRecorder = nil
+        Task { [weak self] in
+            await recorder?.stop(recoverDiskRemainder: false, sessionID: id)
+            // Disconnect without END: recovery uses the saved WAV, not the socket.
+            await client?.disconnect()
+            guard let self, self.activeID == id else { return }
+            // streamClient stays set until recovery has saved the failure record, so the
+            // record keeps the server it was streaming to.
+            await self.recoverFromStreamTerminalFailure(jobId: id, error: message)
+            guard self.activeID == id else { return }
+            self.streamClient = nil
+        }
     }
 
     private func runStreamConnectLoop(
@@ -2253,7 +2139,7 @@ final class DictationViewModel: ObservableObject {
         }
         switch mode {
         case .unifiedStream:
-            await stopUnifiedStream(id: id)
+            await stopContinuousStream(id: id)
             return
 
         case .batch:
@@ -3141,31 +3027,29 @@ final class DictationViewModel: ObservableObject {
         }
     }
 
-    private func stopUnifiedStream(id: UUID) async {
+    /// Stream stop: ends the continuous recording, flushes the frame session once,
+    /// drains the send queue, then sends END and awaits the receive task's final.
+    /// No VAD replay, synthetic tail, or merge. A missing final goes to the
+    /// terminal failure path, which keeps the WAV for saved-audio recovery.
+    private func stopContinuousStream(id: UUID) async {
         guard activeID == id,
               activeDictationMode == .unifiedStream,
-              unifiedStopRequestedSessionID != id,
               phase == .connecting || phase == .recording else { return }
-        unifiedStopRequestedSessionID = id
 
         let sessionRecorder = streamRecorder
-        let client = unifiedStreamClient
-        let audioPipeline = unifiedStreamAudioPipeline
         let recordedDurationMs = recordingStartTime.map {
             Date().timeIntervalSince($0) * 1000
         } ?? 0
-        FileLogger.shared.info(.transcription, "unified stream stop requested", payload: [
+        FileLogger.shared.info(.transcription, "stream stop requested", payload: [
             "jobId": id.uuidString,
             "recordedDurationMs": recordedDurationMs
         ], session: .init(id: id))
 
-        returnToIdleDeadline = Date().addingTimeInterval(Self.unifiedFinalWaitTimeout + 5)
+        returnToIdleDeadline = makeReturnToIdleDeadline(
+            config: SharedConfig.load(),
+            recordingDurationSeconds: recordedDurationMs / 1000
+        )
         phase = .transcribing
-        if fallbackNotice == nil {
-            fallbackNotice = "Waiting up to \(Int(Self.unifiedFinalWaitTimeout)) seconds "
-                + "for the unified stream final; "
-                + "received text is kept if final delivery fails."
-        }
         UIApplication.shared.isIdleTimerDisabled = false
 
         var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -3182,153 +3066,159 @@ final class DictationViewModel: ObservableObject {
                 dictationID: id)
         }
 
+        // Capture stops first. Frames already produced stay queued for the drain.
         await sessionRecorder?.stop(recoverDiskRemainder: false, sessionID: id)
-        guard await canContinueUnifiedSessionAfterAwait(id) else { return }
+        guard canContinueSession(id) else { return }
 
-        let stopTailSampleCount = Int(16_000 * Self.unifiedStopTailDuration)
-        await audioPipeline?.appendStopTail(
-            [Float](repeating: 0, count: stopTailSampleCount))
-        guard await canContinueUnifiedSessionAfterAwait(id) else { return }
-
-        var stopFailure: Error?
-        do {
-            try await audioPipeline?.finish()
-        } catch {
-            stopFailure = error
+        // The frame session's remainder is emitted exactly once, before the queue closes.
+        if let producer = continuousFrameProducer, let failure = producer.finish() {
+            handleContinuousFramingFailure(id: id, producer: producer, failure: failure)
+            return
         }
-        guard await canContinueUnifiedSessionAfterAwait(id) else { return }
+        guard canContinueSession(id) else { return }
+        chunkSendQueue.setRecordingActive(false)
 
-        var finalReceived = false
+        let client = streamClient
+        let stopBudgetSeconds = isDetachedReplacementFinalization(id)
+            ? replacementFinalizationTimeRemaining(for: id)
+            : SharedConfig.Defaults.streamFinalTimeout
+        let stopSafetyDeadline = DispatchTime.now().uptimeNanoseconds &+
+            UInt64(stopBudgetSeconds * 1_000_000_000)
+
+        var queueDrained = false
+        var queueDrainOutcome: StreamChunkConsumerOutcome = .timedOut
+        if let consumerTask = chunkConsumerTask {
+            let drainStart = Date()
+            let (drainEvents, drainContinuation) =
+                AsyncStream<StreamChunkConsumerOutcome>.makeStream()
+            let drainWaitTask = Task {
+                let outcome = await consumerTask.value
+                drainContinuation.yield(outcome)
+                drainContinuation.finish()
+            }
+            let drainTimeoutNanoseconds = Int(min(
+                remainingStopBudgetNanoseconds(until: stopSafetyDeadline),
+                UInt64(Int.max)
+            ))
+            let drainTimeoutSource = DispatchSource.makeTimerSource(
+                flags: .strict,
+                queue: DispatchQueue.global(qos: .userInitiated))
+            drainTimeoutSource.schedule(
+                deadline: .now() + .nanoseconds(drainTimeoutNanoseconds),
+                leeway: .nanoseconds(0))
+            // Keep the deadline producer off MainActor while the consumer is suspended.
+            drainTimeoutSource.setEventHandler {
+                drainContinuation.yield(.timedOut)
+                drainContinuation.finish()
+            }
+            drainTimeoutSource.resume()
+            queueDrainOutcome = await drainEvents.first(where: { _ in true }) ?? .timedOut
+            drainWaitTask.cancel()
+            drainTimeoutSource.cancel()
+            queueDrained = queueDrainOutcome == .drained
+            let drainElapsedMs = Date().timeIntervalSince(drainStart) * 1000
+            FileLogger.shared.log(queueDrained ? .info : .warn, .network,
+                                  "Stream: backlog flushed", payload: [
+                "jobId": id.uuidString,
+                "server": selectedServer ?? "none",
+                "depth": chunkSendQueue.depth,
+                "drained": queueDrained,
+                "outcome": String(describing: queueDrainOutcome),
+                "elapsed_ms": drainElapsedMs
+            ], session: .init(id: id))
+        }
+        guard canContinueSession(id) || isDetachedReplacementFinalization(id) else { return }
+        chunkConsumerTask?.cancel()
+        chunkConsumerTask = nil
+
+        // No reconnect here: audio already sent on the old socket cannot be replayed
+        // onto a fresh one, so a lost connection at stop is a terminal failure.
+        var connected = false
         if let client {
+            connected = await client.isConnected()
+        }
+        var serverFinal: String?
+        var stopFailure: String?
+        var endSent = false
+        if !queueDrained {
+            stopFailure = "audio backlog did not drain (\(String(describing: queueDrainOutcome)))"
+        } else if let client, connected {
             do {
                 try await client.sendEnd()
+                endSent = true
+                markStopFinalizationReady(id)
+                guard let sessionReceiveTask = streamReceiveTasksBySessionID[id] ?? receiveTask else {
+                    throw WhisperError.networkError(URLError(.notConnectedToInternet))
+                }
+                serverFinal = try await sessionReceiveTask.value
             } catch {
-                stopFailure = stopFailure ?? error
+                stopFailure = error.localizedDescription
             }
-            guard await canContinueUnifiedSessionAfterAwait(id) else { return }
-
-            markStopFinalizationReady(id)
-            do {
-                _ = try await client.awaitFinal(timeout: Self.unifiedFinalWaitTimeout)
-                finalReceived = true
-            } catch {
-                stopFailure = stopFailure ?? error
-            }
-            guard await canContinueUnifiedSessionAfterAwait(id)
-                    || isDetachedReplacementFinalization(id) else { return }
         } else {
-            stopFailure = stopFailure ?? UnifiedStreamClientError.notConnected
+            stopFailure = "stream connection was lost before END"
         }
+        guard canContinueSession(id) || isDetachedReplacementFinalization(id) else { return }
 
-        let snapshot: UnifiedStreamTranscriptSnapshot
-        if let client {
-            snapshot = await client.transcriptSnapshot()
-            guard await canContinueUnifiedSessionAfterAwait(id)
-                    || isDetachedReplacementFinalization(id) else { return }
+        let finalText = serverFinal?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if stopFailure == nil, !finalText.isEmpty {
+            deliverContinuousStreamFinal(id: id, text: finalText)
         } else {
-            let receivedText = livePartial
-            snapshot = UnifiedStreamTranscriptSnapshot(
-                displayText: receivedText,
-                terminalAggregate: nil,
-                degradedAggregate: receivedText.isEmpty ? nil : receivedText)
-        }
-        if !isDetachedReplacementFinalization(id) {
-            livePartial = snapshot.displayText
-        }
-
-        if isDetachedReplacementFinalization(id) {
-            if stopFailure == nil,
-               finalReceived,
-               let finalText = snapshot.terminalAggregate,
-               !finalText.isEmpty {
+            let reason = stopFailure ?? "The streaming server returned no final transcript."
+            FileLogger.shared.error(.transcription, "Stream produced no final transcript", payload: [
+                "jobId": id.uuidString,
+                "reason": String(reason.prefix(160))
+            ], session: .init(id: id))
+            if isDetachedReplacementFinalization(id) {
                 finishArtifactCapture(id, audio: RecordingStore.shared.streamWavURL(for: id),
-                                      server: finalText, delivered: finalText, outcome: .transcribed)
-                TranscriptionHistory.shared.add(text: finalText, id: id)
-                removeDeliveredFailedJobRecord(for: id)
+                                      server: serverFinal, delivered: nil,
+                                      outcome: .transcriptionError)
                 publishFinalizingSessionTerminalSnapshot(
                     id: id,
-                    status: .completed,
-                    text: finalText)
+                    status: .error,
+                    errorMessage: replacementFailureMessages[id]
+                        ?? "Streaming could not produce a transcript.")
+            } else if endSent {
+                // END reached the server, so the saved whole-recording retry is the recovery.
+                await recoverFromStreamTerminalFailure(jobId: id, error: "Stream final unavailable: \(reason)")
             } else {
-                let degradedText = snapshot.degradedAggregate ?? snapshot.displayText
-                finishArtifactCapture(id, audio: RecordingStore.shared.streamWavURL(for: id),
-                                      server: snapshot.terminalAggregate,
-                                      delivered: degradedText.isEmpty ? nil : degradedText,
-                                      outcome: .transcriptionError)
-                if !degradedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    TranscriptionHistory.shared.add(text: degradedText, id: id)
-                    publishFinalizingSessionTerminalSnapshot(
-                        id: id,
-                        status: .completed,
-                        text: degradedText)
-                } else {
-                    publishFinalizingSessionTerminalSnapshot(
-                        id: id,
-                        status: .error,
-                        errorMessage: replacementFailureMessages[id]
-                            ?? "Unified stream could not produce a transcript.")
-                }
+                handleStreamTerminalFailure(jobId: id, error: "Stream final unavailable: \(reason)")
             }
+        }
+
+        // A replacement owns the active slot and its own stream state; only this
+        // session's local client is disconnected here.
+        if isDetachedReplacementFinalization(id) {
             await client?.disconnect()
             return
         }
-
-        if stopFailure == nil,
-           finalReceived,
-           let finalText = snapshot.terminalAggregate,
-           !finalText.isEmpty {
-            finishArtifactCapture(id, audio: RecordingStore.shared.streamWavURL(for: id),
-                                  server: finalText, delivered: finalText, outcome: .transcribed)
-            TranscriptionHistory.shared.add(text: finalText, id: id)
-            if !replacementFinalizingSessionIDs.contains(id) {
-                RecordingStore.shared.deleteStreamWav(for: id)
-            }
-            fallbackNotice = nil
-            FileLogger.shared.info(.transcription, "Unified stream aggregate final received", payload: [
-                "jobId": id.uuidString,
-                "textLength": finalText.count
-            ], session: .init(id: id))
-            phase = .done(finalText)
-        } else {
-            let degradedText = snapshot.degradedAggregate ?? snapshot.displayText
-            finishArtifactCapture(id, audio: RecordingStore.shared.streamWavURL(for: id),
-                                  server: snapshot.terminalAggregate,
-                                  delivered: degradedText.isEmpty ? nil : degradedText,
-                                  outcome: .transcriptionError)
-            let failureReason = stopFailure?.localizedDescription
-                ?? "The unified streaming server returned no aggregate transcript."
-            let failureMessage = "Unified stream final unavailable: \(failureReason)"
-            _ = preserveStreamFailure(jobId: id, error: failureMessage)
-
-            if !degradedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                TranscriptionHistory.shared.add(text: degradedText, id: id)
-                fallbackNotice = "Unified stream could not finalize. Showing received text; "
-                    + "the full recording is retained for manual recovery."
-                FileLogger.shared.warn(.transcription, "Unified stream returned a degraded transcript", payload: [
-                    "jobId": id.uuidString,
-                    "textLength": degradedText.count,
-                    "reason": String(failureReason.prefix(160))
-                ], session: .init(id: id))
-                phase = .done(degradedText)
-            } else {
-                fallbackNotice = nil
-                let message = "Unified streaming could not produce a transcript. "
-                    + "The full recording is available for manual recovery if it was saved."
-                FileLogger.shared.error(.transcription, "Unified stream produced no transcript", payload: [
-                    "jobId": id.uuidString,
-                    "reason": String(failureReason.prefix(160))
-                ], session: .init(id: id))
-                phase = .error(message)
-            }
-        }
-
-        unifiedStreamEventTask?.cancel()
-        unifiedStreamEventTask = nil
-        unifiedStreamAudioPipeline = nil
+        guard activeID == id else { return }
+        continuousFrameProducer = nil
         streamRecorder = nil
-        unifiedStreamClient = nil
+        streamClient = nil
         await client?.disconnect()
-        guard activeID == id, activeDictationMode == .unifiedStream else { return }
+    }
+
+    /// Delivers a nonempty Stream final. Detached replacement finalization publishes
+    /// through the finalizing snapshot instead of the visible phase.
+    private func deliverContinuousStreamFinal(id: UUID, text: String) {
+        let detached = isDetachedReplacementFinalization(id)
+        finishArtifactCapture(id, audio: RecordingStore.shared.streamWavURL(for: id),
+                              server: text, delivered: text, outcome: .transcribed)
+        TranscriptionHistory.shared.add(text: text, id: id)
+        if detached {
+            removeDeliveredFailedJobRecord(for: id)
+            publishFinalizingSessionTerminalSnapshot(id: id, status: .completed, text: text)
+            return
+        }
+        if !replacementFinalizingSessionIDs.contains(id) {
+            RecordingStore.shared.deleteStreamWav(for: id)
+        }
+        fallbackNotice = nil
+        FileLogger.shared.info(.transcription, "Stream final received", payload: [
+            "jobId": id.uuidString,
+            "textLength": text.count
+        ], session: .init(id: id))
+        phase = .done(text)
     }
 
     // MARK: - Recovery (Phase 4)
@@ -3568,7 +3458,7 @@ final class DictationViewModel: ObservableObject {
             && !streamRecorderIsRecording
     }
 
-    /// Loads saved audio for `jobId`, routes it through the unified transcription
+    /// Loads saved audio for `jobId`, routes it through the saved-audio transcription
     /// entrypoint, and on success cleans up the audio file + failed-job record.
     /// Returns the transcribed text on success; throws on failure. Does NOT touch
     /// `phase` or `activeID` — callers own delivery.
@@ -3980,6 +3870,8 @@ final class DictationViewModel: ObservableObject {
             streamReceiveTasksBySessionID[previousSessionID] = nil
         }
         let capture = artifactCaptures[sessionID]
+        // Continuous Stream has no VAD chunks, so it keeps no per-chunk review rows.
+        let continuousSession = activeDictationMode == .unifiedStream
         let sessionTask = Task { [weak self] in
             guard let self else { throw WhisperError.networkError(URLError(.cancelled)) }
             return try await client.receiveMessages(onPartial: { [weak self] partial in
@@ -4027,9 +3919,11 @@ final class DictationViewModel: ObservableObject {
                         self.chunkSplitterTelemetryWriter?.event(event)
                         capture?.append(.vadEvent(event))
                     }
-                    self.mergeChunkReview(id: chunkId, update: .responseText(responseText))
+                    if !continuousSession {
+                        self.mergeChunkReview(id: chunkId, update: .responseText(responseText))
+                    }
                 }
-            })
+            }, partialMode: continuousSession ? .continuousDeltas : .chunked)
         }
         receiveTask = sessionTask
         streamReceiveTaskSessionID = sessionID
@@ -4043,6 +3937,16 @@ final class DictationViewModel: ObservableObject {
     ) async -> Bool {
         guard activeID == sessionID, !Task.isCancelled else { return false }
         guard streamReconnectAttemptedSessionID != sessionID else { return false }
+        // Stream: once audio was attempted on this socket, a fresh socket would
+        // miss it. Fail the session instead of resuming mid-recording.
+        if activeDictationMode == .unifiedStream,
+           continuousAudioAttemptedSessionID == sessionID {
+            FileLogger.shared.warn(.network, "Stream: reconnect refused after audio send attempt", payload: [
+                "jobId": sessionID.uuidString,
+                "reason": reason
+            ], session: .init(id: sessionID))
+            return false
+        }
         streamReconnectAttemptedSessionID = sessionID
 
         let startedAt = Date()
@@ -4078,6 +3982,8 @@ final class DictationViewModel: ObservableObject {
         aacSourceSampleRate: Int
     ) async -> StreamChunkConsumerOutcome {
         let backoff = SharedConfig.Defaults.streamChunkRetryBackoffSeconds
+        // Continuous Stream sends frames, not VAD chunks, so it keeps no per-frame review rows.
+        let continuousSession = activeDictationMode == .unifiedStream
         var aacEncoder: StreamingAACChunkEncoder?
         while !Task.isCancelled {
             guard activeID == sessionID else { return .cancelled }
@@ -4136,9 +4042,11 @@ final class DictationViewModel: ObservableObject {
                 do {
                     let audioMode = try await client.waitForNegotiatedAudioMode()
                     guard !Task.isCancelled, activeID == sessionID else { return .cancelled }
+                    continuousAudioAttemptedSessionID = sessionID
                     switch audioMode {
                     case .float32PCM:
                         try await client.sendChunk(id: chunkId, samples: samples)
+                        continuousFrameProducer?.markSent()
                     case .aacM4A:
                         let encoder: StreamingAACChunkEncoder
                         if let aacEncoder {
@@ -4170,7 +4078,9 @@ final class DictationViewModel: ObservableObject {
                         guard let self, self.activeID == sessionID else { return }
                         let sentAt = Date()
                         self.chunkSentAt[chunkId] = sentAt
-                        self.mergeChunkReview(id: chunkId, update: .sentAt(sentAt))
+                        if !continuousSession {
+                            self.mergeChunkReview(id: chunkId, update: .sentAt(sentAt))
+                        }
                     }
                     if firstChunkSentAt == nil {
                         let sentAt = Date()
@@ -4464,15 +4374,6 @@ final class DictationViewModel: ObservableObject {
         guard cancellationInProgressID != id else { return }
         artifactCaptures.removeValue(forKey: id)?.discard()
         let sessionMode = activeDictationMode
-        let unifiedClient = unifiedStreamClient
-        let unifiedAudioPipeline = unifiedStreamAudioPipeline
-        let shouldSendUnifiedCancel: Bool
-        switch phase {
-        case .connecting, .recording, .transcribing:
-            shouldSendUnifiedCancel = sessionMode == .unifiedStream
-        case .done, .error, .cancelled:
-            shouldSendUnifiedCancel = false
-        }
         cancellationInProgressID = id
         serverSelectionTask?.cancel()
         serverSelectionTask = nil
@@ -4488,11 +4389,8 @@ final class DictationViewModel: ObservableObject {
         lastChunkSplitterPublishTime = nil
         lastPublishedChunkSplitterState = nil
         let sessionRecorder = streamRecorder
-        if sessionMode == .unifiedStream {
-            unifiedStreamEventTask?.cancel()
-            unifiedStreamEventTask = nil
-            unifiedAudioPipeline?.cancel()
-        }
+        // Stream: drop frames not yet queued. Nil for Chunked, so this is a no-op there.
+        continuousFrameProducer?.abort()
 
         // Keep the localhost /state listener alive for cancelGraceSeconds so a
         // suspended keyboard can return and fetch the terminal .cancelled
@@ -4537,28 +4435,12 @@ final class DictationViewModel: ObservableObject {
         chunkSplitterState = nil
         lastChunkSplitterPublishTime = nil
         lastPublishedChunkSplitterState = nil
-        if sessionMode == .unifiedStream {
-            if shouldSendUnifiedCancel, let unifiedClient {
-                do {
-                    try await unifiedClient.sendCancel()
-                } catch {
-                    FileLogger.shared.debug(.network, "Unified stream CANCEL was not sent", payload: [
-                        "jobId": id.uuidString,
-                        "error": String(error.localizedDescription.prefix(120))
-                    ], session: .init(id: id))
-                }
-                guard activeID == id, activeDictationMode == sessionMode else { return }
-            }
-            await unifiedClient?.disconnect()
-            guard activeID == id, activeDictationMode == sessionMode else { return }
-            unifiedStreamClient = nil
-            unifiedStreamAudioPipeline = nil
-            unifiedStreamEventTask = nil
-        }
+        // Disconnects without END: cancel never sends audio end or waits for a final.
         await streamClient?.disconnect()
         guard activeID == id else { return }
         streamClient = nil
         streamRecorder = nil
+        continuousFrameProducer = nil
 
         FileLogger.shared.info(.transcription, "cancel: batch teardown", session: .init(id: id))
         UIApplication.shared.isIdleTimerDisabled = false
@@ -4596,7 +4478,6 @@ final class DictationViewModel: ObservableObject {
         chunkSplitterTelemetryWriter = nil
         activeID = nil
         activeDictationMode = nil
-        unifiedStopRequestedSessionID = nil
         // Retain the terminal .cancelled payload in the localhost /state holder
         // for terminalStateRetentionSeconds so a suspended/reappearing keyboard
         // can still fetch it; id-matching on the keyboard side makes a stale

@@ -69,7 +69,6 @@ class AppSettings: ObservableObject {
     @Published var autoCapitalizationEnabled: Bool = true
     @Published var autocorrectOnSpaceEnabled: Bool = true
     @Published var dictationMode: SharedConfig.DictationMode = .batch
-    @Published var unifiedStreamServerBaseURL: String = SharedConfig.Defaults.unifiedStreamServerBaseURLDefault
     @Published var verboseLogging: Bool = SharedConfig.Defaults.verboseLoggingDefault
     @Published var hapticsEnabled: Bool = SharedConfig.Defaults.hapticsEnabledDefault
     @Published var keyboardLanguage: KeyboardLanguage = SharedConfig.Defaults.keyboardLanguageDefault
@@ -118,7 +117,6 @@ class AppSettings: ObservableObject {
         autoCapitalizationEnabled = SharedConfig.autoCapitalizationEnabled()
         autocorrectOnSpaceEnabled = SharedConfig.autocorrectOnSpaceEnabled()
         dictationMode = SharedConfig.dictationMode()
-        unifiedStreamServerBaseURL = SharedConfig.unifiedStreamServerBaseURL()
         verboseLogging = SharedConfig.verboseLoggingEnabled()
         hapticsEnabled = SharedConfig.hapticsEnabled()
         keyboardLanguage = SharedConfig.keyboardLanguage()
@@ -176,9 +174,6 @@ class AppSettings: ObservableObject {
             FileLogger.shared.info(.settings, "saving dictationMode",
                                    payload: ["value": newValue.rawValue])
             self?.saveDictationMode(newValue)
-        }.store(in: &cancellables)
-        $unifiedStreamServerBaseURL.dropFirst().sink { [weak self] newValue in
-            self?.saveUnifiedStreamServerBaseURL(newValue)
         }.store(in: &cancellables)
         $verboseLogging.dropFirst().sink { [weak self] newValue in
             FileLogger.shared.info(.settings, "saving verboseLogging",
@@ -389,7 +384,6 @@ class AppSettings: ObservableObject {
         appGroupDefaults?.set(autoCapitalizationEnabled, forKey: SharedConfig.Defaults.autoCapitalizationEnabledKey)
         appGroupDefaults?.set(autocorrectOnSpaceEnabled, forKey: SharedConfig.Defaults.autocorrectOnSpaceEnabledKey)
         appGroupDefaults?.set(dictationMode.rawValue, forKey: SharedConfig.Defaults.dictationModeKey)
-        saveUnifiedStreamServerBaseURL(unifiedStreamServerBaseURL)
         appGroupDefaults?.set(verboseLogging, forKey: SharedConfig.Defaults.verboseLoggingKey)
         appGroupDefaults?.set(hapticsEnabled, forKey: SharedConfig.Defaults.hapticsEnabledKey)
         appGroupDefaults?.set(keyboardLanguage.rawValue, forKey: SharedConfig.Defaults.keyboardLanguageKey)
@@ -464,11 +458,6 @@ class AppSettings: ObservableObject {
 
     private func saveDictationMode(_ mode: SharedConfig.DictationMode) {
         appGroupDefaults?.set(mode.rawValue, forKey: SharedConfig.Defaults.dictationModeKey)
-        postSettingsChanged()
-    }
-
-    private func saveUnifiedStreamServerBaseURL(_ url: String) {
-        appGroupDefaults?.set(url, forKey: SharedConfig.Defaults.unifiedStreamServerBaseURLKey)
         postSettingsChanged()
     }
 
@@ -651,8 +640,6 @@ class AppSettings: ObservableObject {
         autoCapitalizationEnabled = SharedConfig.Defaults.autoCapitalizationEnabledDefault
         autocorrectOnSpaceEnabled = SharedConfig.Defaults.autocorrectOnSpaceEnabledDefault
         dictationMode = .batch
-        unifiedStreamServerBaseURL = SharedConfig.Defaults.unifiedStreamServerBaseURLDefault
-        saveUnifiedStreamServerBaseURL(unifiedStreamServerBaseURL)
         verboseLogging = SharedConfig.Defaults.verboseLoggingDefault
         hapticsEnabled = SharedConfig.Defaults.hapticsEnabledDefault
         keyboardLanguage = SharedConfig.Defaults.keyboardLanguageDefault

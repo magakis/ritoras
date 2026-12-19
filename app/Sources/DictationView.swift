@@ -146,12 +146,12 @@ struct DictationView: View {
                 .foregroundColor(Color(.systemRed))
 
             Text(viewModel.streamConnectionNotice
-                 ?? (viewModel.activeModeLabel == "STREAM" ? "Connecting…" : "Starting…"))
+                 ?? (viewModel.activeModeIsLiveStream ? "Connecting…" : "Starting…"))
                 .font(.title2)
                 .fontWeight(.medium)
                 .multilineTextAlignment(.center)
 
-            if viewModel.activeModeLabel == "STREAM",
+            if viewModel.activeModeIsLiveStream,
                viewModel.streamConnectionNotice != nil {
                 Button("Stop") {
                     Task { await viewModel.stop(expectedID: requestId) }

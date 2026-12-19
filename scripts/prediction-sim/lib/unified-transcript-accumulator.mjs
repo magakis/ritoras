@@ -1,137 +1,77 @@
-// Pure-logic mirror of shared/UnifiedStreamProtocol.swift message parsing and transcript state.
+// Pure-logic JS mirror of the /stream accumulation rules in
+// shared/WhisperStreamClient.swift (StreamPartialAccumulator and the
+// receive loop's partial/final handling).
+//
+// Partials build the live display text. The final transcript is returned
+// separately and is never merged into the partial text.
 
-function requireObject(value, label) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new TypeError(`${label} must be a JSON object.`);
-  }
-  return value;
-}
+export const STREAM_PARTIAL_MODES = Object.freeze({
+  chunked: 'chunked',
+  continuousDeltas: 'continuousDeltas',
+});
 
-function requireString(value, field) {
-  if (typeof value !== 'string') {
-    throw new TypeError(`${field} must be a string.`);
-  }
-  return value;
-}
+export class StreamPartialAccumulator {
+  #mode;
+  #text = '';
 
-function requireNumber(value, field) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new TypeError(`${field} must be a finite number.`);
-  }
-  return value;
-}
-
-function requireInteger(value, field) {
-  if (!Number.isInteger(value)) {
-    throw new TypeError(`${field} must be an integer.`);
-  }
-  return value;
-}
-
-function parseFinalSegment(value) {
-  const segment = requireObject(value, 'Final segment');
-  return {
-    segmentIndex: requireInteger(segment.segment_index, 'segment_index'),
-    transcription: requireString(segment.transcription, 'transcription'),
-    startS: requireNumber(segment.start_s, 'start_s'),
-    endS: requireNumber(segment.end_s, 'end_s'),
-    emittedAtS: requireNumber(segment.emitted_at_s, 'emitted_at_s'),
-    reason: requireString(segment.reason, 'reason'),
-  };
-}
-
-export function parseUnifiedStreamMessage(text) {
-  const message = requireObject(JSON.parse(text), 'Server message');
-  const type = requireString(message.type, 'type');
-
-  switch (type) {
-    case 'interim':
-      return {
-        type,
-        segmentIndex: requireInteger(message.segment_index, 'segment_index'),
-        transcription: requireString(message.transcription, 'transcription'),
-        startS: requireNumber(message.start_s, 'start_s'),
-        audioEndS: requireNumber(message.audio_end_s, 'audio_end_s'),
-      };
-    case 'final_segment':
-      return { type, ...parseFinalSegment(message) };
-    case 'final': {
-      if (!Array.isArray(message.segments)) {
-        throw new TypeError('segments must be an array.');
-      }
-      return {
-        type,
-        transcription: requireString(message.transcription, 'transcription'),
-        segments: message.segments.map(parseFinalSegment),
-        reason: requireString(message.reason, 'reason'),
-      };
+  constructor(mode) {
+    if (mode !== STREAM_PARTIAL_MODES.chunked && mode !== STREAM_PARTIAL_MODES.continuousDeltas) {
+      throw new TypeError(`Unknown partial mode: ${mode}`);
     }
-    case 'PONG':
-      return { type: 'pong' };
-    case 'error':
-      return { type, message: requireString(message.message, 'message') };
-    case 'cancelled':
-      return { type };
+    this.#mode = mode;
+  }
+
+  get text() {
+    return this.#text;
+  }
+
+  // Returns true when the display text should be published.
+  consume(partial) {
+    if (typeof partial !== 'string') {
+      throw new TypeError('partial must be a string.');
+    }
+
+    if (this.#mode === STREAM_PARTIAL_MODES.chunked) {
+      this.#text = this.#text === '' ? partial : `${this.#text} ${partial}`;
+      return true;
+    }
+
+    const delta = partial.trim();
+    if (delta === '') return false;
+    this.#text = this.#text === '' ? delta : `${this.#text} ${delta}`;
+    return true;
+  }
+}
+
+// Mirrors one /stream frame as the receive loop handles it.
+// Partial: folds into the display text and reports the chunk result when the
+// frame carries an ID (even for empty ACKs). Final: reports the chunk result
+// when it carries an ID and returns the transcript without merging it.
+export function consumeStreamFrame(accumulator, frame) {
+  switch (frame?.type) {
+    case 'partial': {
+      const chunkResult = chunkResultOf(frame, 'partial');
+      const publish = accumulator.consume(frame.transcription) ? accumulator.text : null;
+      return { chunkResult, publish, final: null };
+    }
+    case 'final':
+      return {
+        chunkResult: chunkResultOf(frame, 'final'),
+        publish: null,
+        final: frame.transcription,
+      };
     default:
-      return { type: 'unknown', messageType: type };
+      throw new TypeError(`Unsupported /stream frame type: ${frame?.type}`);
   }
 }
 
-export class UnifiedStreamTranscriptAccumulator {
-  #committedSegments = new Map();
-  #interimSegmentIndex = null;
-  #interimText = null;
-  #finalText = null;
-
-  consume(message) {
-    switch (message?.type) {
-      case 'interim':
-        if (this.#committedSegments.has(message.segmentIndex)) return;
-        this.#interimSegmentIndex = message.segmentIndex;
-        this.#interimText = message.transcription;
-        break;
-      case 'final_segment':
-        this.#committedSegments.set(message.segmentIndex, message.transcription);
-        if (this.#interimSegmentIndex === message.segmentIndex) {
-          this.#interimSegmentIndex = null;
-          this.#interimText = null;
-        }
-        break;
-      case 'final':
-        for (const segment of message.segments) {
-          this.#committedSegments.set(segment.segmentIndex, segment.transcription);
-        }
-        this.#interimSegmentIndex = null;
-        this.#interimText = null;
-        this.#finalText = message.transcription;
-        break;
-      default:
-        break;
-    }
+function chunkResultOf(frame, kind) {
+  if (typeof frame.transcription !== 'string') {
+    throw new TypeError('transcription must be a string.');
   }
-
-  get displayText() {
-    const committedText = [...this.#committedSegments.keys()]
-      .sort((left, right) => left - right)
-      .map(segmentIndex => this.#committedSegments.get(segmentIndex));
-    const visibleText = [...committedText, this.#interimText]
-      .filter(text => text !== null && text !== undefined && text.length > 0);
-    return visibleText.join(' ');
+  if (frame.chunk_id === undefined || frame.chunk_id === null) return null;
+  if (!Number.isInteger(frame.chunk_id) || frame.chunk_id < 0) {
+    throw new TypeError('chunk_id must be a non-negative integer.');
   }
-
-  get terminalAggregate() {
-    return this.#finalText;
-  }
-
-  get degradedAggregate() {
-    return this.#finalText === null ? this.displayText : null;
-  }
-
-  snapshot() {
-    return {
-      displayText: this.displayText,
-      terminalAggregate: this.terminalAggregate,
-      degradedAggregate: this.degradedAggregate,
-    };
-  }
+  return { id: frame.chunk_id, kind, text: frame.transcription };
 }

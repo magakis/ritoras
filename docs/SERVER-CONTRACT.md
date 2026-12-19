@@ -268,7 +268,7 @@ the referenced server's default `pcm`.
 
 | Type | Shape | Meaning |
 |------|-------|---------|
-| `partial` | `{"type":"partial","transcription":"...","chunk_id":N}` | Result associated with one audio chunk |
+| `partial` | `{"type":"partial","transcription":"...","chunk_id":N}` | Result text. On Chunked it is the result for chunk `N`. On Stream it is an incremental delta that may omit `chunk_id` (§6) |
 | `final` | `{"type":"final","transcription":"...","chunk_id":N}` | Terminal result after `END` and drain |
 | `PONG` | `{"type":"PONG"}` | Response to `PING`; echoes `ping_seq` when supplied |
 | `error` | `{"type":"error","message":"..."}` | Server-reported failure; the current client treats it as terminal outside v2 negotiation |
@@ -294,10 +294,10 @@ negotiation.
 
 #### Negotiation and CONFIG
 
-For an unpinned session with AAC enabled (on by default), the client completes
+For an unpinned Chunked session with AAC enabled (on by default), the client completes
 the existing `PING`/`PONG` probe, sends one `CONFIG` before any binary frame, and
 waits for `CONFIG_ACK`. When AAC is disabled or the session is legacy-pinned,
-the client sends no `CONFIG` and uses Protocol v1 Float32 behavior. The ACK wait
+the client sends no `CONFIG` and uses Protocol v1 Float32 behavior. Stream never negotiates. The ACK wait
 is bounded inside the existing **32-second** `streamWsConnectTimeout`
 connection-setup budget; it does not add another 32-second timeout. When
 required, the client sends only one `CONFIG` text frame per WebSocket
@@ -436,113 +436,81 @@ the prefix. Do not send ADTS, add another length prefix, or split one container
 across messages. The declared source rate may be 16 kHz or 48 kHz; server
 decoding normalizes either to 16 kHz mono Float32.
 
-### Experimental unified streaming protocol (`/stream-unified`)
+### Live `/stream` framing: Chunked and Stream
 
-`/stream-unified` is an experimental WebSocket endpoint for continuous raw
-Float32 PCM streaming. It is a separate protocol from `/stream` and is not a
-drop-in format option for the existing stream client. The Ritoras experimental
-mode derives `ws://` or `wss://` from its configured HTTP(S) base URL and appends
-`/stream-unified`. The upgrade request uses
-`Authorization: Bearer <key>`; an authentication failure closes with code
-`1008` and does not send an error frame.
+Both live modes use the selected server from the configured server list and its
+`/stream` WebSocket. Neither uses a separate route, URL key, or server. Bearer
+authentication, the `PING`/`PONG` probe, liveness, and the 32-second connection
+budget are the same as above. The modes differ in audio source and encoding:
 
-There is no ready/handshake frame and no format negotiation. The client sends
-only 16 kHz mono Float32 little-endian PCM: it never sends `CONFIG`, never
-negotiates a format, and never sends AAC, regardless of the existing `/stream`
-AAC setting.
+| | Chunked | Stream |
+|---|---|---|
+| Audio source | VAD-bounded chunks (§7) | Every converted sample from the continuous recorder buffer |
+| Encoding | Float32 PCM, or `aac-m4a` after negotiation (Protocol v2) | Float32 PCM only; no `CONFIG`, no AAC, no `?format=` query |
+| Binary frame | `[4-byte BE chunk_id][payload]` | `[4-byte BE chunk_id][float32 LE PCM @ 16 kHz mono]` |
+| VAD, splitter, and AAC settings | Apply | Do not apply |
 
-#### Client → server
+#### Stream frames
 
-Each binary audio frame has this layout:
+- Frames are sent in recording order as the recorder produces audio. Each full
+  frame holds **8,960 samples** (560 ms at 16 kHz). The last frame may be shorter.
+- Chunk IDs start at **1**, increase by one for each emitted frame, and never
+  wrap. They are unique within a socket. Recorder callback buffer numbers are
+  unrelated and are not used.
+- Silence is sent as converted. There is no VAD gating, trimming, or splitter,
+  and no synthetic silence is appended.
+- The sender holds at most **64 frames** (about 36 s of audio) in its FIFO.
+  Overflow ends the stream as a failure and keeps the WAV; no frame is dropped
+  silently.
+- At stop, the recorder is stopped without disk recovery. Its sub-frame
+  remainder, if any, is emitted once before the send queue is closed.
+- After the queue drains, the client sends **one** `END`. The server flushes its
+  engine, may send more ACKs, then sends one `final`. That `final` has no
+  recording token; the client accepts its absence.
+- Stream never resumes on a replacement socket after an audio frame was
+  attempted (§8).
 
-| Offset | Size | Field |
-|--------|------|-------|
-| 0 | 4 bytes | `chunk_id`, unsigned 32-bit integer, big-endian |
-| 4 | N × 4 bytes | Float32 PCM samples, little-endian, 16 kHz mono |
-
-Frames must contain at least one sample (8 bytes total), and the payload length
-must satisfy `(frame_length - 4) % 4 == 0`. Chunk IDs must be unique within a
-connection; duplicate IDs are silently dropped. Audio is processed in receive
-order, so clients send frames chronologically with monotonically increasing
-IDs. Audio frames have no per-frame acknowledgement.
-
-The only supported client text controls are JSON objects:
-
-| Frame | Shape | Purpose |
-|-------|-------|---------|
-| Text JSON | `{"type":"PING"}` | Connection probe; an optional `ping_seq` value is echoed verbatim in PONG. |
-| Text JSON | `{"type":"CANCEL"}` | Cancels the session; the server replies `cancelled` and closes normally. |
-| Text JSON | `{"type":"END"}` | Ends audio input and requests the aggregate final result. |
-
-Malformed JSON, a non-object JSON value, or any unsupported text control
-(including `CONFIG`) produces
-`{"type":"error","message":"unsupported control type: ..."}` or the
-corresponding malformed-message error, then closes with code `1003`.
-
-#### Server → client
-
-The server sends JSON text frames with these schemas:
-
-```json
-{"type":"interim","segment_index":1,"transcription":"...","start_s":0.0,"audio_end_s":0.56}
-```
-
-`interim` is the current open segment and is not emitted when its transcript is
-empty.
-
-```json
-{"type":"final_segment","segment_index":0,"transcription":"...","start_s":0.0,"end_s":0.56,"emitted_at_s":1.12,"reason":"endpoint"}
-```
-
-Standalone `final_segment` frames are emitted only when an endpoint finalizes a
-segment; their `reason` is `endpoint`.
-
-```json
-{"type":"final","transcription":"...","segments":[{"segment_index":0,"transcription":"...","start_s":0.0,"end_s":0.56,"emitted_at_s":1.12,"reason":"endpoint"}],"reason":"END"}
-```
-
-`final` is the aggregate result. `transcription` is the space-joined segment
-text. If END finalizes an open segment, that segment is included in `segments`
-with `reason` set to `end`.
-
-```json
-{"type":"PONG"}
-{"type":"PONG","ping_seq":123}
-{"type":"error","message":"..."}
-{"type":"cancelled"}
-```
-
-`PONG` echoes the optional `ping_seq` value without changing its JSON type.
-`error` reports a server exception and closes with code `1011`; `cancelled` is
-the response to CANCEL.
-
-#### Finalization and close behavior
-
-Only `{"type":"END"}` requests the aggregate `final`. A bare WebSocket
-disconnect never produces a final response. CANCEL returns `cancelled`; END and
-CANCEL close normally with code `1000`. Invalid or unsupported client controls
-close with `1003`, authentication failures close with `1008`, and server
-exceptions close with `1011` after an error frame where the connection permits
-it.
-
-The recommended client send cadence is approximately **0.56 seconds**. The
-server endpoint silence threshold is **2.2 seconds**, with approximately
-**2.08 seconds** of algorithmic latency (1.04 s chunk + 1.04 s right-context).
-
-On stop, the Ritoras client streams **1.5 seconds** of synthetic silence
-(24,000 zero-valued samples at 16 kHz) through the audio frame pipeline before
-sending END, giving the server's rolling windows trailing right-context per its
-settle margin.
+Stream response semantics are in §6. Chunked frames keep the chunk IDs of §7
+and the Protocol v1 and v2 rules above.
 
 ---
 
 ## 6. Result semantics and stop behavior
 
-- `partial` responses are **raw per-chunk outputs**. They are display-only in
-  the app and are not accepted as the terminal transcription.
+### Chunked: per-chunk results
+
+- `partial` responses are **per-chunk outputs** for the chunk named by
+  `chunk_id`. They are display-only in the app and are not accepted as the
+  terminal transcription.
 - The `final` response is the accepted streaming result.
 - A **non-empty** `final` is accepted even when the session produced zero
   partial responses.
+
+### Stream: continuous deltas and session final
+
+Stream runs on the same `partial`, `final`, and `PONG` shapes, but a continuous
+session does not produce one result per frame. The behavior below was verified
+on the nemotron-unified deployment (§9):
+
+- **Partials are incremental deltas.** A partial may be non-empty and carry no
+  `chunk_id`. Empty or whitespace-only deltas do not change the display.
+  Non-empty deltas are trimmed and appended once with the existing separator.
+  Later partials never replace earlier text.
+- **ACKs are not text boundaries.** The server can acknowledge several committed
+  chunk IDs, with text on the first and empty strings on the rest. A `chunk_id`
+  is kept for ordering and diagnostics even when its text is empty. One delta
+  does not map to one frame, and a frame's text is not confined to its ID.
+- **The session `final` is authoritative.** After END it carries the full
+  session transcript and a last `chunk_id` that may be null. The client returns
+  that transcript as the result. It is never appended to the deltas, never
+  merged with them, and never run through the chunk-final merger. An empty
+  `final` is not success; the existing terminal-failure path applies.
+- **Cancel or disconnect produces no `final`.** The WAV stays on disk for
+  saved-audio recovery (§8).
+- **Busy.** The server may accept the upgrade, then send an `error` frame and
+  close with **1013**. Ritoras treats this as a failure, not an empty success.
+
+### Stop sequence (both live modes)
 
 When the user stops recording, the client:
 
@@ -553,11 +521,19 @@ When the user stops recording, the client:
 4. Awaits the `final` response, bounded by
    `SharedConfig.Defaults.streamFinalTimeout` (**120 seconds**).
 
+For Stream, the recorder stops without disk recovery and the sub-frame remainder
+is flushed once before the send queue is marked inactive (§5). No synthetic
+silence is sent before END. END flushes the server's engine, so no
+silence-based tail is needed.
+
 ---
 
-## 7. Client-side Chunk Splitter
+## 7. Client-side Chunk Splitter (Chunked only)
 
-Streaming uses an energy-based RMS voice-activity detector with DC-corrected RMS
+This section applies to Chunked only. Stream sends the continuous buffer as the
+§5 frames and does not use VAD, the splitter, or these settings.
+
+Chunked uses an energy-based RMS voice-activity detector with DC-corrected RMS
 and an adaptive noise floor. The endpoint machine owns chunk boundaries. A
 chunk is emitted only when one of these events occurs:
 
@@ -594,7 +570,7 @@ The endpoint-machine defaults are:
 | `streamVadMinSpeechMs` | `300 ms` | Minimum detected speech in an emitted chunk or stop flush |
 | `streamVadMinChunkMs` | `300 ms` | Minimum total audio in an emitted chunk |
 
-On the Adaptive **Evidence source** path selected before session start (continuous-buffer streams excluded), the client delivers every converted sample exactly once in source order: silence is retained and sent regardless of trim or filtering settings, and no shedding, protected-span reconstruction, or stop trim removes audio. A detected pause cut is deferred rather than emitted immediately: it is flushed through the pause when the next speech onset is confirmed or at stop. False starts keep the armed cut, below-minimum utterances are merged, and minima never veto stop or the cap. Uninterrupted speech or silence is bounded at `maximumDiskRecoveryChunkSamples` (60 s, 960,000 samples); a due natural cut within the cap is preferred, otherwise the cut is forced at the cap and overflow is retained exactly. If the model cannot load or fails, only boundary detection falls back to DSP with the DSP detection settings; delivery is unchanged. The DSP **Detection** mode, standalone Silero, DSP, and unified modes keep their existing chunking behavior. No server or protocol change is required.
+On the Adaptive **Evidence source** path selected before session start (continuous-buffer streams excluded), the client delivers every converted sample exactly once in source order: silence is retained and sent regardless of trim or filtering settings, and no shedding, protected-span reconstruction, or stop trim removes audio. A detected pause cut is deferred rather than emitted immediately: it is flushed through the pause when the next speech onset is confirmed or at stop. False starts keep the armed cut, below-minimum utterances are merged, and minima never veto stop or the cap. Uninterrupted speech or silence is bounded at `maximumDiskRecoveryChunkSamples` (60 s, 960,000 samples); a due natural cut within the cap is preferred, otherwise the cut is forced at the cap and overflow is retained exactly. If the model cannot load or fails, only boundary detection falls back to DSP with the DSP detection settings; delivery is unchanged. The DSP **Detection** mode, standalone Silero, and DSP modes keep their existing chunking behavior. No server or protocol change is required.
 
 The chunking semantics described here do not change the wire format or protocol.
 
@@ -623,10 +599,16 @@ These metadata values do not limit the `/stream` audio payload.
 ## 8. Failure and retry
 
 Connection attempts continue throughout the streaming session. While recording,
-queued streaming chunk sends retry without a fixed attempt limit, using the
+on Chunked, queued chunk sends retry without a fixed attempt limit, using the
 client's backoff between attempts. A dead active transport gets one bounded
 reconnect per session; if it fails, the existing terminal-failure path
 preserves the `.stream.wav` for saved-audio retry.
+
+On Stream, no replacement socket resumes the recording after an audio frame was
+attempted. An ambiguous send, a lost connection after audio, a backlog overflow,
+a busy `1013` close, or a failed drain ends the stream as a failure. The
+recording is then recovered as a whole from the retained WAV. Stream never
+produces a suffix-only final.
 
 If streaming cannot complete, the continuous WAV recording is preserved for a
 later retry. The user-facing failure messages are:
