@@ -376,10 +376,10 @@ final class DictationViewModel: ObservableObject {
     private var reconcilingBackgroundUploadIDs: Set<UUID> = []
     private var backgroundUploadObserver: NSObjectProtocol?
 
-    /// The stream client can wait up to 120 seconds for its own final-frame
-    /// timeout; this replacement budget lets healthy loopback sessions finish
-    /// comfortably while bounding how long a stalled server blocks a new start.
-    private static let replacementFinalizeBudget: TimeInterval = 45
+    /// Matches `streamFinalTimeout` (300 seconds). A replacement session may wait that
+    /// long for a slow server's final before a new start is allowed. A stalled server
+    /// can therefore block a new start for up to 5 minutes.
+    private static let replacementFinalizeBudget: TimeInterval = 300
 
     init() {
         backgroundUploadObserver = NotificationCenter.default.addObserver(

@@ -137,6 +137,19 @@ actor WhisperStreamClient {
     /// Survives reconnects for this client/session after an ambiguous timeout or CONFIG error.
     private var sessionLegacyPinned = false
 
+    /// Transfer and progress counters for the session summary logs. Cumulative for the
+    /// lifetime of this client. `unackedPayloadBytesByChunk` shrinks as chunk ACKs arrive.
+    private let sessionStartedAt = Date()
+    private var sentFrameCount = 0
+    private var sentPayloadBytes = 0
+    private var ackedFrameCount = 0
+    private var ackedPayloadBytes = 0
+    private var unackedPayloadBytesByChunk: [UInt32: Int] = [:]
+    private var partialsAfterEnd = 0
+    private var acksAfterEnd = 0
+    /// Float32 LE PCM at 16 kHz: 4 bytes per sample. Used only to convert PCM bytes to seconds.
+    private static let pcmBytesPerSecond: Double = 16_000 * 4
+
     /// The active WebSocket task, or nil when disconnected.
     private var task: URLSessionWebSocketTask?
     private var receiveFailed = false
@@ -605,6 +618,12 @@ actor WhisperStreamClient {
             maxAge: SharedConfig.Defaults.streamUploadWindowMaxAgeSeconds)
         logUploadWindowEvents(windowEvents, bytes: data.count)
 
+        // Counted before the send so a fast ACK cannot arrive before its bytes are recorded.
+        let payloadBytes = data.count - 4
+        sentFrameCount += 1
+        sentPayloadBytes += payloadBytes
+        unackedPayloadBytesByChunk[id] = payloadBytes
+
         do {
             try await connection.task.send(.data(data))
         } catch {
@@ -651,13 +670,16 @@ actor WhisperStreamClient {
                 at: sentAt,
                 maxAge: SharedConfig.Defaults.streamUploadWindowMaxAgeSeconds)
             logUploadWindowEvents(windowEvents)
-            FileLogger.shared.info(.network, "Stream: END send result", payload: [
+            var endPayload: [String: Any] = [
                 "jobId": dictationID,
                 "server": url.absoluteString,
                 "sent": true,
                 "result": "sent",
                 "timestamp_ms": sentAt.timeIntervalSince1970 * 1000
-            ], session: .init(id: sessionID))
+            ]
+            endPayload.merge(transferSummary()) { _, new in new }
+            FileLogger.shared.info(.network, "Stream: END send result",
+                                   payload: endPayload, session: .init(id: sessionID))
         } catch {
             FileLogger.shared.debug(.network, "Stream: END send result", payload: [
                 "jobId": dictationID,
@@ -714,17 +736,93 @@ actor WhisperStreamClient {
         return error
     }
 
-    /// Records a partial that keeps the stream alive only before END.
+    /// Records a partial as liveness both before and after END. A slow server that is
+    /// still streaming results keeps the post-END wait alive. A partial with `chunk_id`
+    /// is also the server's ACK for that chunk.
     private func touchActivity(
         from task: URLSessionWebSocketTask,
-        generation: UInt64
+        generation: UInt64,
+        chunkId: UInt32?
     ) -> Bool {
         guard isReadyConnection(task, generation: generation) else { return false }
+        if finalizationStarted {
+            partialsAfterEnd += 1
+            if chunkId != nil { acksAfterEnd += 1 }
+        }
+        if let chunkId {
+            recordChunkAck(id: chunkId)
+        }
         let windowEvents = livenessEvaluator.recordPartialReceived(
             at: Date(),
             maxAge: SharedConfig.Defaults.streamUploadWindowMaxAgeSeconds)
         logUploadWindowEvents(windowEvents)
         return true
+    }
+
+    /// Records a CONFIG_ACK as liveness both before and after END.
+    private func touchConfigAck(
+        from task: URLSessionWebSocketTask,
+        generation: UInt64
+    ) -> Bool {
+        guard isReadyConnection(task, generation: generation) else { return false }
+        let windowEvents = livenessEvaluator.configAckReceived(
+            at: Date(),
+            maxAge: SharedConfig.Defaults.streamUploadWindowMaxAgeSeconds)
+        logUploadWindowEvents(windowEvents)
+        return true
+    }
+
+    /// Marks a chunk as ACKed. A chunk can draw several partials, so only the first ACK
+    /// moves its bytes out of the backlog.
+    private func recordChunkAck(id: UInt32) {
+        guard let bytes = unackedPayloadBytesByChunk.removeValue(forKey: id) else { return }
+        ackedFrameCount += 1
+        ackedPayloadBytes += bytes
+    }
+
+    /// Transfer totals for the END and session logs. Audio seconds are exact only for
+    /// Float32 PCM, because AAC frames carry no duration. AAC reports bytes alone.
+    private func transferSummary() -> [String: Any] {
+        let backlogBytes = sentPayloadBytes - ackedPayloadBytes
+        var summary: [String: Any] = [
+            "frames_sent": sentFrameCount,
+            "frames_acked": ackedFrameCount,
+            "bytes_sent": sentPayloadBytes,
+            "bytes_acked": ackedPayloadBytes,
+            "backlog_bytes": backlogBytes,
+        ]
+        if negotiatedAudioMode == .float32PCM {
+            let bytesPerSecond = WhisperStreamClient.pcmBytesPerSecond
+            summary["audio_seconds_sent"] = Double(sentPayloadBytes) / bytesPerSecond
+            summary["backlog_audio_seconds"] = Double(backlogBytes) / bytesPerSecond
+        }
+        return summary
+    }
+
+    /// Session totals for the final and timeout logs. Client RTF is wall time divided by
+    /// audio seconds sent, so it is reported for Float32 PCM only.
+    private func completionSummary(now: Date) -> [String: Any] {
+        var summary = transferSummary()
+        summary["partials_after_end"] = partialsAfterEnd
+        summary["acks_after_end"] = acksAfterEnd
+        let wallSeconds = now.timeIntervalSince(sessionStartedAt)
+        summary["session_wall_ms"] = wallSeconds * 1000
+        if negotiatedAudioMode == .float32PCM {
+            let audioSeconds = Double(sentPayloadBytes) / WhisperStreamClient.pcmBytesPerSecond
+            if audioSeconds > 0 {
+                summary["client_rtf"] = wallSeconds / audioSeconds
+            }
+        }
+        return summary
+    }
+
+    /// Silence before the message being handled. Read before that message counts as evidence.
+    private func silenceBeforeCurrentMessage() -> [String: Any] {
+        let status = livenessStatus()
+        return [
+            "time_since_last_evidence_ms": status.secondsSinceEvidence * 1000,
+            "last_evidence_kind": status.lastEvidenceKind.rawValue,
+        ]
     }
 
     /// Records a PONG for both recording and post-END liveness checks.
@@ -834,6 +932,7 @@ actor WhisperStreamClient {
             at: Date(),
             interval: SharedConfig.Defaults.streamHealthCheckInterval,
             maxMissedPongs: SharedConfig.Defaults.streamMaxMissedPongs,
+            postEndSilenceWindow: SharedConfig.Defaults.streamPostEndSilenceWindowSeconds,
             maxUploadWindowAge: SharedConfig.Defaults.streamUploadWindowMaxAgeSeconds)
         logUploadWindowEvents(status.windowEvents)
         return status
@@ -969,7 +1068,9 @@ actor WhisperStreamClient {
                                     let msg = try JSONDecoder().decode(
                                         StreamPartial.self, from: data)
                                     guard await self.touchActivity(
-                                        from: task, generation: generation) else {
+                                        from: task,
+                                        generation: generation,
+                                        chunkId: msg.chunk_id) else {
                                         throw WhisperStreamTransportError.superseded
                                     }
                                     if let chunkId = msg.chunk_id {
@@ -1004,6 +1105,8 @@ actor WhisperStreamClient {
                                 case "final":
                                     let msg = try JSONDecoder().decode(
                                         StreamFinal.self, from: data)
+                                    // Read the silence before this final counts as evidence.
+                                    let silence = await self.silenceBeforeCurrentMessage()
                                     guard await self.touchFinal(
                                         from: task, generation: generation) else {
                                         throw WhisperStreamTransportError.superseded
@@ -1037,6 +1140,9 @@ actor WhisperStreamClient {
                                     } else {
                                         payload["elapsed_since_end_ms"] = NSNull()
                                     }
+                                    let sessionTotals = await self.completionSummary(now: Date())
+                                    payload.merge(silence) { _, new in new }
+                                    payload.merge(sessionTotals) { _, new in new }
                                     FileLogger.shared.info(.network, "Received final",
                                                            payload: payload, session: .init(id: self.sessionID))
                                     return msg.transcription
@@ -1050,6 +1156,10 @@ actor WhisperStreamClient {
                                     continue
 
                                 case "CONFIG_ACK":
+                                    guard await self.touchConfigAck(
+                                        from: task, generation: generation) else {
+                                        throw WhisperStreamTransportError.superseded
+                                    }
                                     _ = await self.consumeNegotiationResponse(
                                         text,
                                         from: task,
@@ -1120,8 +1230,9 @@ actor WhisperStreamClient {
                 }
             }
 
-            // While recording, partials or PONGs count as activity. After END, only PONGs
-            // count because no more partials are expected.
+            // Before END, partials, CONFIG_ACK, or PONGs count as activity. After END, any
+            // partial, CONFIG_ACK, PONG, or final counts as progress, so a slow server that
+            // keeps sending results is not declared dead.
             group.addTask { [self] in
                 let interval = SharedConfig.Defaults.streamHealthCheckInterval
                 let maxMissed = SharedConfig.Defaults.streamMaxMissedPongs
@@ -1143,6 +1254,7 @@ actor WhisperStreamClient {
                 }
 
                 return try await withTaskCancellationHandler {
+                    var tick = 0
                     for await _ in ticks {
                         guard !Task.isCancelled else { return "" }
                         guard await self.isReadyConnection(
@@ -1162,8 +1274,10 @@ actor WhisperStreamClient {
                             generation: generation) else {
                             throw WhisperStreamTransportError.superseded
                         }
+                        tick += 1
+                        await self.logLivenessTick(status, tick: tick)
                         if status.shouldTimeout {
-                            let missingEvidence = status.endSent ? "PONG" : "activity"
+                            let missingEvidence = status.endSent ? "progress" : "activity"
                             guard await self.logLivenessTimeoutIfCurrent(
                                 status,
                                 missingEvidence: missingEvidence,
@@ -1215,14 +1329,34 @@ actor WhisperStreamClient {
         generation: UInt64
     ) -> Bool {
         guard isReadyConnection(task, generation: generation) else { return false }
+        var payload: [String: Any] = [
+            "id": dictationID,
+            "staleSec": status.secondsSinceEvidence,
+            "lastEvidenceKind": status.lastEvidenceKind.rawValue,
+            "interval": interval,
+            "maxMissedPongs": maxMissed,
+            "endSent": status.endSent,
+        ]
+        payload.merge(completionSummary(now: Date())) { _, new in new }
         FileLogger.shared.warn(.network,
                                "Stream liveness: no \(missingEvidence), declaring timeout",
-                               payload: ["id": dictationID,
-                                         "staleSec": status.secondsSinceEvidence,
-                                         "interval": interval,
-                                         "maxMissedPongs": maxMissed,
-                                         "endSent": status.endSent])
+                               payload: payload)
         return true
+    }
+
+    /// Periodic liveness snapshot at debug level, about every 30 s at the 5 s tick.
+    private func logLivenessTick(_ status: StreamLivenessEvaluator.Evaluation, tick: Int) {
+        guard tick % 6 == 0 else { return }
+        var payload: [String: Any] = [
+            "jobId": dictationID,
+            "endSent": status.endSent,
+            "staleSec": status.secondsSinceEvidence,
+            "lastEvidenceKind": status.lastEvidenceKind.rawValue,
+            "windowOpen": status.windowOpen,
+        ]
+        payload.merge(transferSummary()) { _, new in new }
+        FileLogger.shared.debug(.network, "Stream liveness tick",
+                                payload: payload, session: .init(id: sessionID))
     }
 
     private func elapsedSinceEndMs() -> Double? {
@@ -1294,6 +1428,16 @@ actor WhisperStreamClient {
             var lapsed = false
         }
 
+        /// What kind of server or client event produced the current liveness evidence.
+        enum EvidenceKind: String {
+            case connected
+            case partial
+            case configAck
+            case pong
+            case finalResult
+            case end
+        }
+
         struct Evaluation {
             let endSent: Bool
             let receivedFinal: Bool
@@ -1301,9 +1445,16 @@ actor WhisperStreamClient {
             let shouldTimeout: Bool
             let windowOpen: Bool
             let windowEvents: WindowEvents
+            let lastEvidenceKind: EvidenceKind
         }
 
+        /// Pre-END evidence: connect, partial, CONFIG_ACK, or PONG.
         private var lastActivityDate: Date = .distantPast
+        private var lastActivityKind: EvidenceKind = .connected
+        /// Post-END progress: any partial (including chunk ACKs) or CONFIG_ACK. Recorded
+        /// before and after END; only consulted for evidence after END.
+        private var lastProgressDate: Date?
+        private var lastProgressKind: EvidenceKind = .partial
         private var lastPongDate: Date = .distantPast
         private var lastFinalDate: Date?
         private var endSentAt: Date?
@@ -1324,6 +1475,7 @@ actor WhisperStreamClient {
 
         mutating func recordConnected(at date: Date) {
             lastActivityDate = date
+            lastActivityKind = .connected
             uploadPauseCreditAtEvidence = completedUploadPauseSeconds
         }
 
@@ -1353,16 +1505,15 @@ actor WhisperStreamClient {
             return events
         }
 
+        /// A received partial, including a per-chunk ACK. Counts as liveness before and
+        /// after END, like a PONG.
         mutating func recordPartialReceived(at date: Date, maxAge: TimeInterval) -> WindowEvents {
-            var events = WindowEvents()
-            events.lapsed = expireUploadWindowIfNeeded(at: date, maxAge: maxAge)
-            let closesWindow = endSentAt == nil && closeUploadWindow(at: date, maxAge: maxAge)
-            lastActivityDate = date
-            guard endSentAt == nil else { return events }
-            uploadPauseCreditAtEvidence = completedUploadPauseSeconds
-            uploadWindowReopenBlocked = false
-            events.closed = closesWindow
-            return events
+            recordProgress(at: date, kind: .partial, maxAge: maxAge)
+        }
+
+        /// A received CONFIG_ACK. Counts as liveness before and after END, like a PONG.
+        mutating func configAckReceived(at date: Date, maxAge: TimeInterval) -> WindowEvents {
+            recordProgress(at: date, kind: .configAck, maxAge: maxAge)
         }
 
         mutating func recordPongReceived(at date: Date, maxAge: TimeInterval) -> WindowEvents {
@@ -1371,6 +1522,29 @@ actor WhisperStreamClient {
             events.closed = closeUploadWindow(at: date, maxAge: maxAge)
             lastPongDate = date
             lastActivityDate = date
+            lastActivityKind = .pong
+            uploadPauseCreditAtEvidence = completedUploadPauseSeconds
+            uploadWindowReopenBlocked = false
+            return events
+        }
+
+        /// Shared path for partials and CONFIG_ACK. Closes the upload window against the
+        /// evidence that preceded this event, then records this event as the new evidence.
+        /// The close must run before the evidence update.
+        private mutating func recordProgress(
+            at date: Date,
+            kind: EvidenceKind,
+            maxAge: TimeInterval
+        ) -> WindowEvents {
+            var events = WindowEvents()
+            events.lapsed = expireUploadWindowIfNeeded(at: date, maxAge: maxAge)
+            events.closed = closeUploadWindow(at: date, maxAge: maxAge)
+            lastProgressDate = date
+            lastProgressKind = kind
+            if endSentAt == nil {
+                lastActivityDate = date
+                lastActivityKind = kind
+            }
             uploadPauseCreditAtEvidence = completedUploadPauseSeconds
             uploadWindowReopenBlocked = false
             return events
@@ -1390,45 +1564,64 @@ actor WhisperStreamClient {
             return events
         }
 
+        /// Silence threshold: `interval * maxMissedPongs` while recording (pre-END), and
+        /// `postEndSilenceWindow` after END. Any qualifying evidence resets the clock.
         mutating func evaluate(
             at now: Date,
             interval: TimeInterval,
             maxMissedPongs: Int,
+            postEndSilenceWindow: TimeInterval,
             maxUploadWindowAge: TimeInterval
         ) -> Evaluation {
             var events = WindowEvents()
             events.lapsed = expireUploadWindowIfNeeded(at: now, maxAge: maxUploadWindowAge)
-            let evidenceDate = currentEvidenceDate
+            let evidence = currentEvidence
             let secondsSinceEvidence = max(
                 0,
-                now.timeIntervalSince(evidenceDate)
+                now.timeIntervalSince(evidence.date)
                     - (completedUploadPauseSeconds - uploadPauseCreditAtEvidence)
                     - currentUploadPauseSeconds(
                         at: now,
-                        evidenceDate: evidenceDate,
+                        evidenceDate: evidence.date,
                         maxAge: maxUploadWindowAge)
             )
+            let silenceThreshold = endSentAt != nil
+                ? postEndSilenceWindow
+                : interval * Double(maxMissedPongs)
             return Evaluation(
                 endSent: endSentAt != nil,
                 receivedFinal: receivedFinal,
                 secondsSinceEvidence: secondsSinceEvidence,
-                shouldTimeout: !receivedFinal
-                    && secondsSinceEvidence >= interval * Double(maxMissedPongs),
+                shouldTimeout: !receivedFinal && secondsSinceEvidence >= silenceThreshold,
                 windowOpen: uploadWindowOpenedAt != nil,
-                windowEvents: events)
+                windowEvents: events,
+                lastEvidenceKind: evidence.kind)
         }
 
-        private var currentEvidenceDate: Date {
-            if let endSentAt {
-                return max(endSentAt, max(lastPongDate, lastFinalDate ?? .distantPast))
+        /// The evidence that resets the silence clock. Before END: last connect, partial,
+        /// CONFIG_ACK, or PONG. After END: the newest of END, PONG, final, or progress.
+        /// Ties keep the earlier candidate in that order.
+        private var currentEvidence: (date: Date, kind: EvidenceKind) {
+            guard let endSentAt else {
+                return (lastActivityDate, lastActivityKind)
             }
-            return lastActivityDate
+            var best: (date: Date, kind: EvidenceKind) = (endSentAt, .end)
+            if lastPongDate > best.date {
+                best = (lastPongDate, .pong)
+            }
+            if let lastFinalDate, lastFinalDate > best.date {
+                best = (lastFinalDate, .finalResult)
+            }
+            if let lastProgressDate, lastProgressDate > best.date {
+                best = (lastProgressDate, lastProgressKind)
+            }
+            return best
         }
 
         private mutating func closeUploadWindow(at date: Date, maxAge: TimeInterval) -> Bool {
             guard let openedAt = uploadWindowOpenedAt else { return false }
             let pausedUntil = min(date, openedAt.addingTimeInterval(maxAge))
-            let pausedFrom = max(openedAt, currentEvidenceDate)
+            let pausedFrom = max(openedAt, currentEvidence.date)
             if pausedUntil > pausedFrom {
                 completedUploadPauseSeconds += pausedUntil.timeIntervalSince(pausedFrom)
             }
@@ -1444,7 +1637,7 @@ actor WhisperStreamClient {
             let deadline = openedAt.addingTimeInterval(maxAge)
             guard now >= deadline else { return false }
 
-            let pausedFrom = max(openedAt, currentEvidenceDate)
+            let pausedFrom = max(openedAt, currentEvidence.date)
             if deadline > pausedFrom {
                 completedUploadPauseSeconds += deadline.timeIntervalSince(pausedFrom)
             }

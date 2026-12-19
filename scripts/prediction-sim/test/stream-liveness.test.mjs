@@ -4,6 +4,7 @@ import {
   STREAM_HEALTH_CHECK_INTERVAL_SECONDS,
   STREAM_LIVENESS_SILENCE_WINDOW_SECONDS,
   STREAM_MAX_MISSED_PONGS,
+  STREAM_POST_END_SILENCE_WINDOW_SECONDS,
 } from '../lib/transcription-timeouts.mjs';
 import {
   STREAM_UPLOAD_WINDOW_MAX_AGE_SECONDS,
@@ -86,7 +87,7 @@ describe('stream liveness evaluator', () => {
     assert.strictEqual(atDeadline.shouldTimeout, true);
   });
 
-  it('keeps an END behind the open chunk window covered, then restores strict PONG-only liveness', () => {
+  it('keeps an END behind the open chunk window covered, then lets post-END progress reset the silence clock', () => {
     const evaluator = createConnectedEvaluator();
     evaluator.frameEnqueued({ bytes: 1_291_664, at: 0 });
     evaluator.markEndSent({ at: 1 });
@@ -96,15 +97,81 @@ describe('stream liveness evaluator', () => {
     assert.strictEqual(duringUpload.windowOpen, true);
     assert.strictEqual(duringUpload.shouldTimeout, false);
 
-    evaluator.partialReceived({ at: 4.5 });
-    assert.strictEqual(evaluator.evaluate({ at: 4.5 }).windowOpen, true);
+    // A post-END partial is progress, so it closes the upload window.
+    const partial = evaluator.partialReceived({ at: 4.5 });
+    assert.strictEqual(partial.closed, true);
+    assert.strictEqual(evaluator.evaluate({ at: 4.5 }).windowOpen, false);
 
-    const pong = evaluator.pongReceived({ at: 5 });
-    assert.strictEqual(pong.closed, true);
+    evaluator.pongReceived({ at: 5 });
     evaluator.partialReceived({ at: 10 });
-    assert.strictEqual(evaluator.evaluate({ at: 10 }).secondsSinceEvidence, 5);
-    assert.strictEqual(evaluator.evaluate({ at: 20 - 0.001 }).shouldTimeout, false);
-    assert.strictEqual(evaluator.evaluate({ at: 20 }).shouldTimeout, true);
+    assert.strictEqual(evaluator.evaluate({ at: 10 }).secondsSinceEvidence, 0);
+    assert.strictEqual(
+      evaluator.evaluate({ at: 10 + STREAM_POST_END_SILENCE_WINDOW_SECONDS - 0.001 }).shouldTimeout,
+      false,
+    );
+    assert.strictEqual(
+      evaluator.evaluate({ at: 10 + STREAM_POST_END_SILENCE_WINDOW_SECONDS }).shouldTimeout,
+      true,
+    );
+  });
+
+  it('gives a post-END silence window of 60 seconds, not the 15-second pre-END window', () => {
+    const evaluator = createConnectedEvaluator();
+    evaluator.markEndSent({ at: 1 });
+
+    assert.strictEqual(
+      evaluator.evaluate({ at: 1 + STREAM_LIVENESS_SILENCE_WINDOW_SECONDS }).shouldTimeout,
+      false,
+    );
+    assert.strictEqual(
+      evaluator.evaluate({ at: 1 + STREAM_POST_END_SILENCE_WINDOW_SECONDS - 0.001 }).shouldTimeout,
+      false,
+    );
+    assert.strictEqual(
+      evaluator.evaluate({ at: 1 + STREAM_POST_END_SILENCE_WINDOW_SECONDS }).shouldTimeout,
+      true,
+    );
+  });
+
+  it('treats a post-END CONFIG_ACK as progress that resets the silence clock', () => {
+    const evaluator = createConnectedEvaluator();
+    evaluator.markEndSent({ at: 1 });
+
+    evaluator.configAckReceived({ at: 50 });
+    const status = evaluator.evaluate({ at: 50 });
+    assert.strictEqual(status.lastEvidenceKind, 'configAck');
+    assert.strictEqual(status.secondsSinceEvidence, 0);
+    assert.strictEqual(
+      evaluator.evaluate({ at: 50 + STREAM_POST_END_SILENCE_WINDOW_SECONDS - 0.001 }).shouldTimeout,
+      false,
+    );
+    assert.strictEqual(
+      evaluator.evaluate({ at: 50 + STREAM_POST_END_SILENCE_WINDOW_SECONDS }).shouldTimeout,
+      true,
+    );
+  });
+
+  it('reports the newest post-END evidence kind and keeps the earlier candidate on a tie', () => {
+    const evaluator = createConnectedEvaluator();
+    evaluator.markEndSent({ at: 1 });
+    assert.strictEqual(evaluator.evaluate({ at: 1 }).lastEvidenceKind, 'end');
+
+    evaluator.partialReceived({ at: 10 });
+    assert.strictEqual(evaluator.evaluate({ at: 10 }).lastEvidenceKind, 'partial');
+
+    evaluator.pongReceived({ at: 10 });
+    assert.strictEqual(evaluator.evaluate({ at: 10 }).lastEvidenceKind, 'pong');
+  });
+
+  it('reports the pre-END evidence kind from partials and PONGs', () => {
+    const evaluator = createConnectedEvaluator();
+    assert.strictEqual(evaluator.evaluate({ at: 0 }).lastEvidenceKind, 'connected');
+
+    evaluator.partialReceived({ at: 2 });
+    assert.strictEqual(evaluator.evaluate({ at: 2 }).lastEvidenceKind, 'partial');
+
+    evaluator.pongReceived({ at: 4 });
+    assert.strictEqual(evaluator.evaluate({ at: 4 }).lastEvidenceKind, 'pong');
   });
 
   it('closes a post-END upload window on a final frame', () => {
@@ -198,15 +265,15 @@ describe('stream liveness evaluator', () => {
     postEnd.frameEnqueued({ bytes: STREAM_UPLOAD_WINDOW_MINIMUM_BYTES, at: 0 });
     postEnd.markEndSent({ at: 1 });
     assert.strictEqual(postEnd.evaluate({ at: 30 }).windowEvents.lapsed, true);
-    postEnd.partialReceived({ at: 31 });
     assert.strictEqual(postEnd.frameEnqueued({
       bytes: STREAM_UPLOAD_WINDOW_MINIMUM_BYTES,
-      at: 32,
+      at: 31,
     }).opened, false);
-    postEnd.pongReceived({ at: 33 });
+    // Post-END partials are progress, so they clear the lapse block like a PONG does.
+    postEnd.partialReceived({ at: 32 });
     assert.strictEqual(postEnd.frameEnqueued({
       bytes: STREAM_UPLOAD_WINDOW_MINIMUM_BYTES,
-      at: 34,
+      at: 33,
     }).opened, true);
   });
 

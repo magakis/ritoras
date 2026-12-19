@@ -490,8 +490,10 @@ struct SharedConfig {
         static let streamVadMaxNoiseSecDefault: Double = 6.0
         /// WebSocket connection timeout.
         static let streamWsConnectTimeout: TimeInterval = 32.0
-        /// How long to wait for a final transcription after the last audio chunk.
-        static let streamFinalTimeout: TimeInterval = 120.0
+        /// Hard ceiling on awaiting the final transcription after END (and on the stop
+        /// path's drain). Sized for a slow-but-alive server; the post-END liveness window
+        /// below decides earlier when the server has gone silent.
+        static let streamFinalTimeout: TimeInterval = 300.0
         /// Application-level PING interval; must stay under nginx idle (~60s). Resets the server 600s recv timer and keeps NAT/nginx alive.
         static let streamKeepaliveIntervalSeconds: TimeInterval = 25.0
 
@@ -499,11 +501,15 @@ struct SharedConfig {
         /// PING→PONG immediately, so this detects a dead server without false-timing-out
         /// a long transcription.
         static let streamHealthCheckInterval: TimeInterval = 5.0
-        /// Consecutive health-check intervals without liveness evidence before timeout.
-        /// While recording, PONGs or partials reset the count because partials are
-        /// legitimate activity; after END, only PONGs reset it because the complete WAV
-        /// is preserved client-side, making an aggressive timeout safe. 3 × 5s ≈ 15s.
+        /// Consecutive health-check intervals without liveness evidence before timeout
+        /// while recording (pre-END). PONGs, partials, and CONFIG_ACK reset the count.
+        /// 3 × 5s ≈ 15s.
         static let streamMaxMissedPongs: Int = 3
+        /// Silence window after END before the wait for the final is declared dead.
+        /// Any received partial, CONFIG_ACK, PONG, or final resets it, so a slow server
+        /// that is still streaming results is not cut off. Only a server that goes quiet
+        /// for this long after END times out. Keep it well under streamFinalTimeout.
+        static let streamPostEndSilenceWindowSeconds: TimeInterval = 60.0
         /// Only unusually large audio frames open an upload-aware liveness window.
         /// The 1,291,664-byte incident frame is above this threshold with room for
         /// larger monolithic chunks while ordinary small frames remain unprotected.

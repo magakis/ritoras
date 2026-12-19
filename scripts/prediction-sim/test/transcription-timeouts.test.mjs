@@ -6,6 +6,7 @@ import {
   STREAM_HEALTH_CHECK_INTERVAL_SECONDS,
   STREAM_LIVENESS_SILENCE_WINDOW_SECONDS,
   STREAM_MAX_MISSED_PONGS,
+  STREAM_POST_END_SILENCE_WINDOW_SECONDS,
   STREAM_WS_CONNECT_TIMEOUT_SECONDS,
   SUBMIT_TIMEOUT_RETRY_COUNT,
   TRANSCRIPTION_FAST_FAIL_WINDOW_SECONDS,
@@ -61,9 +62,17 @@ describe('duration-scaled transcription timeouts', () => {
 });
 
 describe('streaming transcription timeouts', () => {
-  it('uses 32-second WebSocket connect and 120-second final/drain waits', () => {
+  it('uses 32-second WebSocket connect and 300-second final/drain waits', () => {
     assert.strictEqual(STREAM_WS_CONNECT_TIMEOUT_SECONDS, 32);
-    assert.strictEqual(STREAM_FINAL_TIMEOUT_SECONDS, 120);
+    assert.strictEqual(STREAM_FINAL_TIMEOUT_SECONDS, 300);
+  });
+
+  it('uses a 60-second post-END silence window, separate from the 15-second pre-END window', () => {
+    assert.strictEqual(STREAM_POST_END_SILENCE_WINDOW_SECONDS, 60);
+    assert.notStrictEqual(
+      STREAM_POST_END_SILENCE_WINDOW_SECONDS,
+      STREAM_LIVENESS_SILENCE_WINDOW_SECONDS,
+    );
   });
 
   it('derives the 15-second liveness window from the ping cadence and missed intervals', () => {

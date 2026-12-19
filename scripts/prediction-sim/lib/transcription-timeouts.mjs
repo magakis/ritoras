@@ -10,12 +10,15 @@ export const SUBMIT_TIMEOUT_RETRY_BACKOFF_SECONDS = 1;
 export const SERVER_PROBE_TIMEOUT_SECONDS = 3;
 export const TRANSCRIPTION_FAST_FAIL_WINDOW_SECONDS = 5;
 export const STREAM_WS_CONNECT_TIMEOUT_SECONDS = 32;
-export const STREAM_FINAL_TIMEOUT_SECONDS = 120;
+export const STREAM_FINAL_TIMEOUT_SECONDS = 300;
 // Shared stream-liveness defaults; stream-liveness.mjs imports these values.
 export const STREAM_HEALTH_CHECK_INTERVAL_SECONDS = 5;
 export const STREAM_MAX_MISSED_PONGS = 3;
+// Pre-END dead-socket window: interval * maxMissedPongs.
 export const STREAM_LIVENESS_SILENCE_WINDOW_SECONDS = STREAM_HEALTH_CHECK_INTERVAL_SECONDS
   * STREAM_MAX_MISSED_PONGS;
+// Post-END silence window. Any partial, CONFIG_ACK, PONG, or final resets it.
+export const STREAM_POST_END_SILENCE_WINDOW_SECONDS = 60;
 
 const RETRYABLE_URL_ERROR_CODES = new Set([
   'cannotConnectToHost',

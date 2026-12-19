@@ -279,8 +279,16 @@ monitor sends every **5 seconds**, and the application keepalive sends every
 liveness monitor times out after **three consecutive 5-second intervals**
 without qualifying activity (nominally about **15 seconds**, with bounded
 upload-window pause credit). This corrects the earlier 60-second summary: the
-configured threshold is three intervals, not 60 seconds. A `PONG` or `partial`
-is qualifying activity while recording; after `END`, only a `PONG` qualifies.
+configured pre-END threshold is three intervals, not 60 seconds. While recording,
+a `PONG`, `partial` (with or without `chunk_id`), or `CONFIG_ACK` is qualifying
+activity.
+
+After `END`, the silence window is **60 seconds**
+(`SharedConfig.Defaults.streamPostEndSilenceWindowSeconds`). Any `partial`
+(including a per-chunk ACK), `CONFIG_ACK`, `PONG`, or `final` resets it. A slow
+server that keeps sending results is therefore not declared dead while it is
+making progress. The wait for `final` is also capped by
+`streamFinalTimeout` (**300 seconds**, §6).
 
 ### Protocol v2 (additive)
 
@@ -519,7 +527,8 @@ When the user stops recording, the client:
    drained only when the FIFO queue is empty and no chunk is in flight.
 3. Sends `{"type":"END"}` after the drain completes.
 4. Awaits the `final` response, bounded by
-   `SharedConfig.Defaults.streamFinalTimeout` (**120 seconds**).
+   `SharedConfig.Defaults.streamFinalTimeout` (**300 seconds**). Post-END
+   silence of **60 seconds** with no progress (§5) also ends the wait early.
 
 For Stream, the recorder stops without disk recovery and the sub-frame remainder
 is flushed once before the send queue is marked inactive (§5). No synthetic
