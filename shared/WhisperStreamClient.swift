@@ -31,8 +31,9 @@ private func scheduleStrictStreamTimer(
 
 // MARK: - Streaming Whisper Client
 //
-// This actor manages a persistent WebSocket connection to the server's /stream
-// endpoint using the custom WhisperLive-style binary+JSON protocol.
+// This actor manages a persistent WebSocket connection to the server's live
+// route (`/chunked` for Chunked, `/stream` for Stream), using the custom
+// WhisperLive-style binary+JSON protocol.
 //
 // Unlike the stateless WhisperClient enum, WhisperStreamClient is stateful
 // (it holds an open URLSessionWebSocketTask for the duration of a dictation
@@ -56,7 +57,7 @@ enum StreamChunkResultKind: Equatable, Sendable {
     case final
 }
 
-/// How `/stream` partial text is folded into the live display text.
+/// How live partial text (Chunked `/chunked`, Stream `/stream`) is folded into the live display text.
 enum StreamPartialMode: Equatable, Sendable {
     /// Chunked: each partial is appended as-is with a space separator.
     case chunked
@@ -66,7 +67,7 @@ enum StreamPartialMode: Equatable, Sendable {
     case continuousDeltas
 }
 
-/// Live display text for one `/stream` socket. The final transcript is never
+/// Live display text for one live socket. The final transcript is never
 /// merged into this text; it is returned separately from `receiveMessages`.
 struct StreamPartialAccumulator {
     let mode: StreamPartialMode
@@ -176,18 +177,22 @@ actor WhisperStreamClient {
 
     // MARK: - Initialization
 
-    /// Creates a streaming client for the given base URL.
+    /// Creates a streaming client for the given base URL and live mode.
     ///
-    /// The URL scheme is rewritten from `http`/`https` to `ws`/`wss` and
-    /// `/stream` is appended to form the WebSocket endpoint.  If the
-    /// `baseURL` contains a path component it is preserved before `/stream`.
+    /// The URL scheme is rewritten from `http`/`https` to `ws`/`wss`, and the
+    /// route for `mode` is appended (see `routePath(for:)`). If the `baseURL`
+    /// contains a path component it is preserved before the route.
     ///
-    /// - Parameter baseURL: Base URL of the Whisper server, e.g.
-    ///   `"http://192.168.1.100:5000"`.
-    /// - Returns: `nil` if the base URL cannot be parsed into a valid WebSocket URL.
+    /// - Parameters:
+    ///   - baseURL: Base URL of the Whisper server, e.g.
+    ///     `"http://192.168.1.100:5000"`.
+    ///   - mode: The live mode this socket serves. Batch has no socket.
+    /// - Returns: `nil` if `mode` has no socket or the base URL cannot be parsed
+    ///   into a valid WebSocket URL.
     init?(
         baseURL: String,
         dictationID: UUID,
+        mode: SharedConfig.DictationMode,
         aacEnabled: Bool,
         aacSourceSampleRate: Int
     ) {
@@ -204,10 +209,25 @@ actor WhisperStreamClient {
             urlString = "ws://" + urlString.dropFirst(7)
         }
 
-        urlString += "/stream"
+        guard let route = Self.routePath(for: mode) else { return nil }
+        urlString += route
 
         guard let parsed = URL(string: urlString) else { return nil }
         self.url = parsed
+    }
+
+    /// WebSocket route for a live dictation mode, appended to the base URL.
+    /// Chunked (`.stream`) uses `/chunked`; Stream (`.unifiedStream`) uses
+    /// `/stream`. Batch never opens a socket, so it has no route (`nil`).
+    static func routePath(for mode: SharedConfig.DictationMode) -> String? {
+        switch mode {
+        case .stream:
+            return "/chunked"
+        case .unifiedStream:
+            return "/stream"
+        case .batch:
+            return nil
+        }
     }
 
     // MARK: - Connection

@@ -1548,7 +1548,8 @@ final class DictationViewModel: ObservableObject {
             "id": id.uuidString
         ], session: .init(id: id))
 
-        // Chunked (.stream) and Stream (.unifiedStream) share the live transport.
+        // Chunked (.stream) and Stream (.unifiedStream) share the live client; each
+        // mode's route (/chunked or /stream) is fixed by WhisperStreamClient.routePath.
         // AAC is Chunked-only; Stream always sends float32 PCM.
         let streamAacEnabled = mode == .stream ? SharedConfig.streamAacEnabled() : false
         let streamAacSourceSampleRate = mode == .stream
@@ -1775,6 +1776,7 @@ final class DictationViewModel: ObservableObject {
                 streamConnectTask = Task { [weak self] in
                     await self?.runStreamConnectLoop(
                         sessionID: id,
+                        mode: mode,
                         recorder: recorder,
                         servers: config.servers,
                         aacEnabled: streamAacEnabled,
@@ -1873,6 +1875,7 @@ final class DictationViewModel: ObservableObject {
             streamConnectTask = Task { [weak self] in
                 await self?.runStreamConnectLoop(
                     sessionID: id,
+                    mode: .unifiedStream,
                     recorder: recorder,
                     servers: servers,
                     aacEnabled: false,
@@ -1951,6 +1954,7 @@ final class DictationViewModel: ObservableObject {
 
     private func runStreamConnectLoop(
         sessionID: UUID,
+        mode: SharedConfig.DictationMode,
         recorder: StreamingAudioRecorder,
         servers: [String],
         aacEnabled: Bool,
@@ -2023,6 +2027,7 @@ final class DictationViewModel: ObservableObject {
                 guard let candidate = WhisperStreamClient(
                     baseURL: server,
                     dictationID: sessionID,
+                    mode: mode,
                     aacEnabled: aacEnabled,
                     aacSourceSampleRate: aacSourceSampleRate) else {
                     let elapsed = Date().timeIntervalSince(attemptStart) * 1000

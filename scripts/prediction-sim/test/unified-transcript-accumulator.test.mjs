@@ -4,6 +4,7 @@ import {
   STREAM_PARTIAL_MODES,
   StreamPartialAccumulator,
   consumeStreamFrame,
+  liveRoutePathForMode,
 } from '../lib/unified-transcript-accumulator.mjs';
 
 const { chunked, continuousDeltas } = STREAM_PARTIAL_MODES;
@@ -146,5 +147,23 @@ describe('/stream accumulator validation', () => {
       () => consumeStreamFrame(accumulator, { type: 'partial', transcription: 'x', chunk_id: 1.5 }),
       TypeError,
     );
+  });
+});
+
+describe('live route selection', () => {
+  it('routes Chunked (stream) to /chunked', () => {
+    assert.equal(liveRoutePathForMode('stream'), '/chunked');
+  });
+
+  it('routes Stream (unifiedStream) to /stream', () => {
+    assert.equal(liveRoutePathForMode('unifiedStream'), '/stream');
+  });
+
+  it('opens no socket for batch', () => {
+    assert.equal(liveRoutePathForMode('batch'), null);
+  });
+
+  it('rejects an unknown mode without falling back to a route', () => {
+    assert.throws(() => liveRoutePathForMode('interim'), TypeError);
   });
 });

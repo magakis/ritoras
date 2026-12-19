@@ -27,10 +27,16 @@ relative to that base URL:
 | Operation | Endpoint |
 |-----------|----------|
 | Batch transcription | `POST {BASE_URL}/transcribe` |
-| Streaming transcription | WebSocket `{BASE_URL}/stream` |
+| Chunked live transcription | WebSocket `{BASE_URL}/chunked` |
+| Stream live transcription | WebSocket `{BASE_URL}/stream` |
 
 The WebSocket endpoint uses the URL scheme corresponding to the configured base
 URL (`ws` for `http`, or `wss` for `https`).
+
+Each live mode uses its own route on the selected server: Chunked uses
+`/chunked` and Stream uses `/stream`. The client never switches a session to the
+other mode's route, and a retry stays on the route it started on. Batch
+transcription opens no WebSocket.
 
 ---
 
@@ -192,7 +198,7 @@ The background connection loop:
    and doubling up to an 8-second cap.
 3. Continues trying for the duration of the dictation session.
 
-The WebSocket `/stream` upgrade request sends the same Bearer authorization
+The WebSocket upgrade request for either live route sends the same Bearer authorization
 header. A rejected handshake is closed with code `1008` and reason
 `Invalid or missing API key`.
 
@@ -207,7 +213,7 @@ replacement WebSocket for the same dictation after a transport failure.
 
 ### Protocol v1 (frozen)
 
-Protocol v1 is the existing `/stream` wire contract. A client that sends no
+Protocol v1 is the existing live wire contract, shared by `/chunked` and `/stream`. A client that sends no
 `CONFIG` uses this protocol; v2 servers continue to accept it without changing
 its binary layout.
 
@@ -292,8 +298,8 @@ making progress. The wait for `final` is also capped by
 
 ### Protocol v2 (additive)
 
-Protocol v2 adds per-connection audio-format negotiation on the same `/stream`
-endpoint. It adds JSON
+Protocol v2 adds per-connection audio-format negotiation on the Chunked `/chunked`
+route. It adds JSON
 text control frames and preserves the four-byte chunk ID prefix. `CONFIG`
 follows the existing JSON text-frame precedent used by `TELEMETRY` in v1; it
 does not add another endpoint or transport. The existing `END`, `PING`,
@@ -444,10 +450,12 @@ the prefix. Do not send ADTS, add another length prefix, or split one container
 across messages. The declared source rate may be 16 kHz or 48 kHz; server
 decoding normalizes either to 16 kHz mono Float32.
 
-### Live `/stream` framing: Chunked and Stream
+### Live framing: Chunked and Stream
 
-Both live modes use the selected server from the configured server list and its
-`/stream` WebSocket. Neither uses a separate route, URL key, or server. Bearer
+Both live modes use the selected server from the configured server list. Each
+mode has its own WebSocket route on that server: Chunked uses `/chunked` and
+Stream uses `/stream`. Neither uses a URL key or a second server, and neither
+falls back to the other's route. Bearer
 authentication, the `PING`/`PONG` probe, liveness, and the 32-second connection
 budget are the same as above. The modes differ in audio source and encoding:
 
@@ -601,7 +609,7 @@ chunk; clients must treat chunk size as unbounded.
 Telemetry retains the existing `maxChunkMs`, `splitSearchWindowMs`, and
 `minSilenceAtSplitMs` configuration keys for capture compatibility, with the
 numeric value `0` indicating that no duration cap or split search is active.
-These metadata values do not limit the `/stream` audio payload.
+These metadata values do not limit the live audio payload.
 
 ---
 
@@ -618,6 +626,10 @@ attempted. An ambiguous send, a lost connection after audio, a backlog overflow,
 a busy `1013` close, or a failed drain ends the stream as a failure. The
 recording is then recovered as a whole from the retained WAV. Stream never
 produces a suffix-only final.
+
+A refused or failed Stream route ends that Stream session. Stream does not switch
+to `/chunked`, and Chunked does not switch to `/stream`; each mode's retry stays
+on its own route.
 
 If streaming cannot complete, the continuous WAV recording is preserved for a
 later retry. The user-facing failure messages are:

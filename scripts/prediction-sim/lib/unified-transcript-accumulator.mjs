@@ -1,6 +1,6 @@
-// Pure-logic JS mirror of the /stream accumulation rules in
-// shared/WhisperStreamClient.swift (StreamPartialAccumulator and the
-// receive loop's partial/final handling).
+// Pure-logic JS mirror of the live-socket rules in
+// shared/WhisperStreamClient.swift (route selection, StreamPartialAccumulator,
+// and the receive loop's partial/final handling).
 //
 // Partials build the live display text. The final transcript is returned
 // separately and is never merged into the partial text.
@@ -9,6 +9,21 @@ export const STREAM_PARTIAL_MODES = Object.freeze({
   chunked: 'chunked',
   continuousDeltas: 'continuousDeltas',
 });
+
+// Mirrors WhisperStreamClient.routePath(for:). Chunked (`stream`) uses
+// `/chunked`; Stream (`unifiedStream`) uses `/stream`; batch opens no socket.
+export function liveRoutePathForMode(mode) {
+  switch (mode) {
+    case 'stream':
+      return '/chunked';
+    case 'unifiedStream':
+      return '/stream';
+    case 'batch':
+      return null;
+    default:
+      throw new TypeError(`Unknown dictation mode: ${mode}`);
+  }
+}
 
 export class StreamPartialAccumulator {
   #mode;
