@@ -126,6 +126,14 @@ struct VADTelemetryFrame: @unchecked Sendable {
     let adaptiveCandidateStartSample: Int?
     let shadowDspFloorDb: Double?
     let shadowDspEvidence: String?
+    // Adaptive-only, true when the open-utterance rescue voted on this callback. Set before qualification and quiet veto.
+    let adaptiveRescueAttempted: Bool?
+}
+
+// One callback level in the open-utterance rescue history. Scalars only, so the history stays tiny on the keyboard.
+private struct AdaptiveRescueLevel {
+    let endSamples: Int
+    let frameDb: Double
 }
 
 enum VADTelemetryEventKind: String, Sendable {
@@ -379,6 +387,9 @@ private final class VADContext: @unchecked Sendable {
     // Weak normal-lock audio. Pinned through trim, filter and stop, but never speech evidence and never a vote.
     private var adaptiveRetentionSourceSpans: [SourceSampleSpan] = []
     private var adaptiveShadowOutput: VADGateOutput?
+    // Open-utterance rescue: capped callback levels since the utterance opened, and this callback's attempt.
+    private var adaptiveRescueLevels: [AdaptiveRescueLevel] = []
+    private var adaptiveRescueAttempted = false
     private let sileroEvidenceProcessor: SileroEvidenceProcessor
     private var idleGapRunSamples = 0
     private var idleGapStartSessionSamples: Int?
@@ -746,6 +757,8 @@ private final class VADContext: @unchecked Sendable {
         adaptiveProtectedSourceSpans.removeAll()
         adaptiveRetentionSourceSpans.removeAll()
         adaptiveShadowOutput = nil
+        adaptiveRescueLevels.removeAll()
+        adaptiveRescueAttempted = false
     }
 
     private func fallBackToDSP(error: Error) {
@@ -854,7 +867,8 @@ private final class VADContext: @unchecked Sendable {
             adaptiveSupportSeconds: adaptiveFrame ? adaptiveLatestDetectorOutput?.supportSeconds : nil,
             adaptiveCandidateStartSample: adaptiveFrame ? adaptiveCandidateStartSample : nil,
             shadowDspFloorDb: adaptiveShadowOutput?.floorDb,
-            shadowDspEvidence: adaptiveShadowOutput?.evidence.rawValue
+            shadowDspEvidence: adaptiveShadowOutput?.evidence.rawValue,
+            adaptiveRescueAttempted: (adaptiveFrame && adaptiveRescueAttempted) ? true : nil
         )
         telemetrySequence &+= 1
         sink.frame(record)
@@ -1059,7 +1073,8 @@ private final class VADContext: @unchecked Sendable {
         sileroEvidence: VADEvidence?,
         endpointActive: Bool,
         endpointOnsetPending: Bool,
-        floorDb: Double?
+        floorDb: Double?,
+        alternativeOnsetEligible: Bool
     ) -> VADEvidence {
         guard let whisperDetector else { return .silence }
         var selected = VADEvidence.silence
@@ -1076,7 +1091,8 @@ private final class VADContext: @unchecked Sendable {
                 highBandRatioDb: highBandRatioDb,
                 sileroEvidence: sileroEvidence,
                 endpointActive: endpointActive,
-                floorDb: floorDb
+                floorDb: floorDb,
+                alternativeOnsetEligible: alternativeOnsetEligible
             )
             adaptiveLatestDetectorOutput = output
             // Candidate and onset times are session-timeline seconds; store them as session samples.
@@ -1100,6 +1116,69 @@ private final class VADContext: @unchecked Sendable {
         }
         adaptiveSelectedEvidence = selected
         return selected
+    }
+
+    // Alternative onset callback contrast above the shadow floor. Per callback, open utterance only.
+    private static let alternativeOnsetContrastDb = 10.0
+
+    // Open-utterance rescue bounds. The margin matches the shadow peak-contrast gate; the window is 500 ms.
+    private static let rescueMarginDb = 8.0
+    private static let rescueSpreadDb = 5.0
+    private static let rescueWindowSamples = 8_000
+    private static let rescueHistoryCapacity = 64
+
+    // A silent whisper callback may vote continuing while an open utterance is well above the shadow floor
+    // and its level still varies. Only speechActive or endPending qualifies, never onsetPending. The vote is
+    // never strong and still goes through qualification and the Test quiet veto. History is cleared on
+    // idle, finalize, cap, reset, fallback, discontinuity and reanchor, which also abstains that callback.
+    private func applyAdaptiveRescue(
+        detected: VADEvidence,
+        callbackDb: Double,
+        startSamples: Int,
+        endSamples: Int,
+        shadow: VADGateOutput,
+        utteranceOpen: Bool,
+        withinUtteranceContext: Bool
+    ) -> VADEvidence {
+        guard utteranceOpen else {
+            adaptiveRescueLevels.removeAll(keepingCapacity: true)
+            adaptiveSelectedEvidence = detected
+            return detected
+        }
+        let contiguous = adaptiveRescueLevels.last.map { $0.endSamples == startSamples } ?? true
+        if !contiguous || shadow.didReanchor || !callbackDb.isFinite {
+            adaptiveRescueLevels.removeAll(keepingCapacity: true)
+        }
+        if callbackDb.isFinite {
+            if adaptiveRescueLevels.count >= Self.rescueHistoryCapacity {
+                adaptiveRescueLevels.removeFirst()
+            }
+            adaptiveRescueLevels.append(AdaptiveRescueLevel(endSamples: endSamples, frameDb: callbackDb))
+        }
+        guard withinUtteranceContext,
+              !shadow.didReanchor,
+              callbackDb.isFinite,
+              detected == .silence,
+              shadow.evidence == .strong || shadow.evidence == .continuing,
+              let floorDb = shadow.floorDb, floorDb.isFinite,
+              callbackDb >= floorDb + Self.rescueMarginDb else {
+            adaptiveSelectedEvidence = detected
+            return detected
+        }
+        let windowStart = endSamples - Self.rescueWindowSamples
+        var lowestDb = Double.infinity
+        var highestDb = -Double.infinity
+        for level in adaptiveRescueLevels where level.endSamples > windowStart && level.endSamples <= endSamples {
+            lowestDb = min(lowestDb, level.frameDb)
+            highestDb = max(highestDb, level.frameDb)
+        }
+        guard highestDb - lowestDb >= Self.rescueSpreadDb else {
+            adaptiveSelectedEvidence = detected
+            return detected
+        }
+        adaptiveRescueAttempted = true
+        adaptiveSelectedEvidence = .continuing
+        return .continuing
     }
 
     // Normal-lock output carries Silero evidence; whisper output votes only when the witness is fresh.
@@ -1245,6 +1324,8 @@ private final class VADContext: @unchecked Sendable {
         pendingEmissionSummary = nil
         let frameDuration = Double(frameLength) / 16_000.0
         let previousEndpointState = endpoint.state
+        // Per-callback: set only when the open-utterance rescue votes on this callback.
+        adaptiveRescueAttempted = false
         let withinUtteranceContext = previousEndpointState == .speechActive
             || previousEndpointState == .endPending
         // Model evidence runs first. A classifier fault switches to DSP before this frame's
@@ -1280,7 +1361,8 @@ private final class VADContext: @unchecked Sendable {
             ? Double(AudioMath.dbFromRms(highBandRms / analysisRms))
             : -100.0
 
-        // The DSP gate runs as a shadow for Adaptive: its votes are never used for evidence.
+        // The DSP gate runs as a shadow for Adaptive: its votes never count as evidence. Its floor
+        // and strong or continuing vote only gate the alternative onset path (see alternativeOnsetEligible).
         let gateOutput: VADGateOutput?
         let output: VADGateOutput
         if usesAdaptiveEvidence {
@@ -1292,13 +1374,33 @@ private final class VADContext: @unchecked Sendable {
             )
             gateOutput = shadow
             adaptiveShadowOutput = shadow
-            let selected = runAdaptiveDetector(
+            // Alternative onset is for cold starts only: the endpoint must be idle or hold a
+            // provisional onset. Open utterances and endPending are excluded because the
+            // detector's own whisperActive/candidate/preference guards cover them. The callback
+            // must sit at least alternativeOnsetContrastDb above a finite shadow floor, and the
+            // shadow must vote strong or continuing without a reanchor.
+            let alternativeOnsetEligible = (previousEndpointState == .idle || previousEndpointState == .onsetPending)
+                && !shadow.didReanchor
+                && frameDb.isFinite
+                && (shadow.evidence == .strong || shadow.evidence == .continuing)
+                && (shadow.floorDb.map { $0.isFinite && frameDb >= $0 + Self.alternativeOnsetContrastDb } ?? false)
+            let detected = runAdaptiveDetector(
                 subframes: adaptiveSubframes,
                 frameStartSamples: frameStartSamples,
                 sileroEvidence: sileroDecision?.evidence,
                 endpointActive: previousEndpointState != .idle,
                 endpointOnsetPending: previousEndpointState == .onsetPending,
-                floorDb: shadow.floorDb
+                floorDb: shadow.floorDb,
+                alternativeOnsetEligible: alternativeOnsetEligible
+            )
+            let selected = applyAdaptiveRescue(
+                detected: detected,
+                callbackDb: frameDb,
+                startSamples: frameStartSamples,
+                endSamples: sessionElapsedSamples,
+                shadow: shadow,
+                utteranceOpen: previousEndpointState != .idle,
+                withinUtteranceContext: withinUtteranceContext
             )
             output = sileroGateOutput(evidence: selected, floorDb: shadow.floorDb)
         } else if usesSileroEvidence {
@@ -2621,6 +2723,8 @@ private final class VADContext: @unchecked Sendable {
     private func armContinuousCut(reason: String, previousEndpointState: String) {
         guard continuousUtteranceOpen else { return }
         continuousUtteranceOpen = false
+        // The armed utterance has ended, so its rescue history ends with it.
+        adaptiveRescueLevels.removeAll(keepingCapacity: true)
         let bufferedSamples = accumulatorSampleCount
         let utteranceSpeechSamples = speechSamples
         let eligible = bufferedSamples >= minChunkSamples && utteranceSpeechSamples >= minSpeechSamples
@@ -2698,6 +2802,8 @@ private final class VADContext: @unchecked Sendable {
         guard continuousUtteranceOpen else { return nil }
         continuousUtteranceOpen = false
         silenceSamples = 0
+        // Finalize or merge ends this utterance's rescue history.
+        adaptiveRescueLevels.removeAll(keepingCapacity: true)
         let cursor = chunkStartSessionSamples ?? sessionElapsedSamples
         let cutSample = continuousQuietCutSample(cursor: cursor)
         let freshSpeech = continuousSpeechSinceCut > 0
@@ -2812,6 +2918,8 @@ private final class VADContext: @unchecked Sendable {
     private func enforceContinuousCap() -> VADEmission? {
         let cap = maximumDiskRecoveryChunkSamples
         guard accumulatorSampleCount >= cap, chunkStartSessionSamples != nil else { return nil }
+        // A forced cap split ends the rescue history without ending the endpoint state.
+        adaptiveRescueLevels.removeAll(keepingCapacity: true)
         pendingCutSamples = nil
         // A forced cut resets the speech since the last cut, so the next ordinary cut needs fresh speech.
         continuousSpeechSinceCut = 0
@@ -2959,6 +3067,7 @@ private final class VADContext: @unchecked Sendable {
         loudFlatTerminatorActive = false
         pendingCutSamples = nil
         continuousUtteranceOpen = false
+        adaptiveRescueLevels.removeAll(keepingCapacity: true)
         continuousSpeechSinceCut = 0
         continuousSilenceRunSamples = 0
         let decisionTimeEndpointState = endpoint.state.rawValue

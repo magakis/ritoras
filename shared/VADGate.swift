@@ -178,6 +178,12 @@ final class VADWhisperDetector: @unchecked Sendable {
     // the floor. It needs neither crest lobes nor a confirmed onset, and it never casts a vote.
     static let retentionSupportSeconds = 0.08
     static let retentionFloorMarginDb = 4.0
+    // Alternative onset, default-off per callback. Only the recorder's open-utterance and
+    // callback-contrast eligibility enables it. It confirms in the same callback from a
+    // contiguous supported run of alternativeOnsetSupportSeconds, with a relaxed high-band
+    // spread. It never seeds a pending candidate, so the original path still owns ties.
+    static let alternativeOnsetSupportSeconds = 0.16
+    static let alternativeSpectralSpreadDb = 4.0
     static let maximumEntries = 512
     private static let timeEpsilon = 1e-9
 
@@ -235,7 +241,8 @@ final class VADWhisperDetector: @unchecked Sendable {
         highBandRatioDb: Double,
         sileroEvidence: VADEvidence? = nil,
         endpointActive: Bool = false,
-        floorDb: Double? = nil
+        floorDb: Double? = nil,
+        alternativeOnsetEligible: Bool = false
     ) -> VADWhisperDetectorOutput {
         os_unfair_lock_lock(&unfairLock)
         defer { os_unfair_lock_unlock(&unfairLock) }
@@ -325,6 +332,7 @@ final class VADWhisperDetector: @unchecked Sendable {
         var witness = isWitnessLocked(supported: supported, end: end, required: required)
         var selected: VADEvidence = .silence
         var confirmedOnset: Double?
+        var alternativeConfirmed = false
 
         if whisperActive {
             if witness {
@@ -336,6 +344,8 @@ final class VADWhisperDetector: @unchecked Sendable {
                 whisperActive = false
             }
         } else {
+            // A candidate carried from an earlier callback blocks the alternative path.
+            let hadCandidateBefore = candidate != nil
             if let current = candidate {
                 let gapEnd = witness ? start : end
                 if gapEnd - current.lastSupportSeconds > bridgeSeconds + Self.timeEpsilon {
@@ -364,10 +374,24 @@ final class VADWhisperDetector: @unchecked Sendable {
             } else if candidate != nil {
                 selected = .silence
             }
+            // Alternative onset: after the original path, only for a cold onset (no preference
+            // resume, no candidate carried in). Confirms now or not at all, so no weaker pending
+            // candidate survives.
+            if confirmedOnset == nil, !hadCandidateBefore, !preferenceActive, alternativeOnsetEligible, supported,
+               let floor = relativeFloor,
+               let alternativeStart = alternativeOnsetStartLocked(floor: floor, end: end) {
+                candidate = nil
+                confirmedOnset = alternativeStart
+                whisperActive = true
+                preferenceActive = true
+                lastWitnessSeconds = end
+                alternativeConfirmed = true
+                selected = .strong
+            }
         }
         // A vote needs a confirmed onset or a witnessed continuation. A provisional
         // candidate keeps its range through retention and casts no speech vote.
-        let freshVote = witness && (selected == .strong || selected == .continuing)
+        let freshVote = (witness || alternativeConfirmed) && (selected == .strong || selected == .continuing)
         return outputLocked(
             selected: selected,
             supported: supported,
@@ -446,7 +470,8 @@ final class VADWhisperDetector: @unchecked Sendable {
     // minLegSeconds must exist, an elevated sample must reach the high-band threshold, and
     // the lobes' mean high-band ratios must differ by spectralSpreadDb. Flat spectra,
     // identical periodic cycles and isolated impulses leave too few or too similar lobes.
-    private func relativeShapeLocked(floor: Double) -> Bool {
+    private func relativeShapeLocked(floor: Double, spectralSpreadDb: Double? = nil) -> Bool {
+        let requiredSpreadDb = spectralSpreadDb ?? Self.spectralSpreadDb
         var maxDb = -Double.infinity
         var minDb = Double.infinity
         for entry in entries {
@@ -489,7 +514,24 @@ final class VADWhisperDetector: @unchecked Sendable {
         closeRun()
         return maxElevatedHbr >= highBandRatioThresholdDb - Self.timeEpsilon &&
             lobeCount >= Self.minLegs &&
-            lobeMaxHbr - lobeMinHbr >= Self.spectralSpreadDb - Self.timeEpsilon
+            lobeMaxHbr - lobeMinHbr >= requiredSpreadDb - Self.timeEpsilon
+    }
+
+    // Alternative onset start. The newest frame must be supported and its contiguous run must
+    // span alternativeOnsetSupportSeconds. The window still needs minLegs modulation legs with
+    // the newest leg inside the bridge, plus the relative shape at the relaxed spread. Returns
+    // the backdated run start, or nil when any part fails.
+    private func alternativeOnsetStartLocked(floor: Double, end: Double) -> Double? {
+        guard let newest = entries.last, abs(newest.endSeconds - end) <= Self.timeEpsilon,
+              let start = contiguousStartLocked(),
+              end - start >= Self.alternativeOnsetSupportSeconds - Self.timeEpsilon else { return nil }
+        let legs = Self.modulationLegs(entries, spreadDb: modulationSpreadDb)
+        guard legs.count >= Self.minLegs,
+              let lastLeg = legs.lastSeconds,
+              end - lastLeg <= bridgeSeconds + Self.timeEpsilon,
+              relativeShapeLocked(floor: floor, spectralSpreadDb: Self.alternativeSpectralSpreadDb)
+        else { return nil }
+        return start
     }
 
     private func isWitnessLocked(supported: Bool, end: Double, required: Double) -> Bool {

@@ -21,6 +21,13 @@ import { SileroEvidenceProcessor, normalizeSileroEvidenceConfig } from './silero
 const ADAPTIVE_SUBFRAME_SAMPLES = 320;
 // Per-callback combine rule: the strongest selected evidence across slices wins.
 const ADAPTIVE_EVIDENCE_RANK = { silence: 0, continuing: 1, strong: 2 };
+// Alternative onset callback contrast above the shadow floor. Mirrors Swift alternativeOnsetContrastDb.
+const ALTERNATIVE_ONSET_CONTRAST_DB = 10;
+// Open-utterance rescue bounds. Mirrors Swift applyAdaptiveRescue: margin matches peakContrastDb, window is 500 ms.
+const RESCUE_MARGIN_DB = 8;
+const RESCUE_SPREAD_DB = 5;
+const RESCUE_WINDOW_SAMPLES = 8000;
+const RESCUE_HISTORY_CAPACITY = 64;
 
 function adaptiveSubframeSampleCounts(frameSamples) {
   const counts = [];
@@ -418,6 +425,10 @@ export function makeRecorderHarness({
   maxNoiseSamples = DEFAULT_MAX_NOISE_SAMPLES,
   endpointMachineEnabled = true,
   utteranceRelativeResetEnabled = true,
+  // Replay-only counterfactual switch (default on). Off disables the open-utterance rescue; it is not a product setting.
+  adaptiveRescueEnabled = true,
+  // Replay-only counterfactual switch (default on). Off withholds alternative onset eligibility; it is not a product setting.
+  alternativeOnsetEnabled = true,
   recorderConfig = {},
   gateConfig = {},
   diskRecovery = false,
@@ -480,6 +491,11 @@ export function makeRecorderHarness({
     // adaptiveRetentionSourceSpans: weak normal-lock audio. Pinned through trim, filter and stop,
     // but never speech evidence and never a vote.
     adaptiveRetentionSourceSpans: [],
+    // Open-utterance rescue: capped callback levels since the utterance opened, and this callback's attempt.
+    adaptiveRescueLevels: [],
+    adaptiveRescueAttempted: false,
+    adaptiveRescueEnabled,
+    alternativeOnsetEnabled,
     gate,
     endpoint,
     endpointMachineEnabled,
@@ -760,6 +776,8 @@ export function makeRecorderHarness({
     // Emits [startSample, endSample) as contiguous chunks capped at MAX_DISK_RECOVERY_CHUNK_SAMPLES
     // and advances the continuous cursor. Empty or backwards ranges emit nothing.
     continuousEmitRange(startSample, endSample, reason, { stop = false, speechMs = 0, silenceMs = null } = {}) {
+      // A forced cap split ends the rescue history without ending the endpoint state (Swift enforceContinuousCap).
+      if (reason === 'forced_cap') this.clearAdaptiveRescueHistory();
       if (endSample <= startSample) return;
       let cursor = startSample;
       while (cursor < endSample) {
@@ -807,6 +825,7 @@ export function makeRecorderHarness({
       }
       if (!this.continuousUtteranceOpen) return;
       this.continuousUtteranceOpen = false;
+      this.clearAdaptiveRescueHistory();
       const pendingSamples = this.sessionElapsedSamples - this.continuousNextUnsent;
       const eligible = pendingSamples >= this.minChunkSamples
         && this.speechSamples >= this.minSpeechSamples;
@@ -898,6 +917,8 @@ export function makeRecorderHarness({
       if (!this.continuousUtteranceOpen) return;
       this.continuousUtteranceOpen = false;
       this.silenceSamples = 0;
+      // Finalize or merge ends this utterance's rescue history.
+      this.clearAdaptiveRescueHistory();
       const next = this.continuousNextUnsent;
       const cutSample = this.continuousQuietCutSample();
       const freshSpeech = this.continuousSpeechSinceCut > 0;
@@ -1117,6 +1138,7 @@ export function makeRecorderHarness({
         this.diskRecoveryEnabled ? 'disk_remainder' : 'flush',
         { stop: true },
       );
+      this.clearAdaptiveRescueHistory();
       if (this.continuousTestPolicy) {
         this.continuousUtteranceOpen = false;
         this.continuousSpeechSinceCut = 0;
@@ -1401,6 +1423,8 @@ export function makeRecorderHarness({
           const supportSeconds = this.adaptiveLatestDetectorOutput?.supportSeconds;
           if (Number.isFinite(supportSeconds)) record.as = supportSeconds;
           copyOptional(record, 'acs', this.adaptiveCandidateStartSample);
+          // Set only when the open-utterance rescue voted on this callback; never emitted otherwise.
+          if (this.adaptiveRescueAttempted) record.wcHold = true;
         }
       } else {
         copyOptional(record, 'fl', output.floorDb);
@@ -1667,6 +1691,8 @@ export function makeRecorderHarness({
 
     // Mirrors Swift resetAdaptiveDetector for the frame-level adaptive state.
     resetAdaptiveFrameState() {
+      this.clearAdaptiveRescueHistory();
+      this.adaptiveRescueAttempted = false;
       this.adaptiveLatestDetectorOutput = null;
       this.adaptiveCandidateStartSample = null;
       this.adaptiveProtectedSourceSpans.length = 0;
@@ -1821,7 +1847,10 @@ export function makeRecorderHarness({
       highBandRatioDb,
       adaptiveSubframes,
       floorDb,
+      shadowEvidence,
+      didReanchor,
     }) {
+      this.adaptiveRescueAttempted = false;
       const defaultCounts = adaptiveSubframeSampleCounts(frameSamples);
       const slices = Array.isArray(adaptiveSubframes) && adaptiveSubframes.length > 0
         ? adaptiveSubframes
@@ -1830,6 +1859,16 @@ export function makeRecorderHarness({
       // Mirrors Swift previousEndpointState != .idle, so onsetPending counts as active.
       const endpointActive = this.endpoint.state !== 'idle';
       const endpointOnsetPending = this.endpoint.state === 'onsetPending';
+      // Alternative onset eligibility mirrors Swift runAdaptiveDetector's caller: cold start only
+      // (idle or onsetPending), no reanchor, shadow strong or continuing, and a callback level at
+      // least ALTERNATIVE_ONSET_CONTRAST_DB above a finite shadow floor.
+      const alternativeOnsetEligible = this.alternativeOnsetEnabled
+        && (this.endpoint.state === 'idle' || this.endpoint.state === 'onsetPending')
+        && !didReanchor
+        && Number.isFinite(frameDb)
+        && (shadowEvidence === 'strong' || shadowEvidence === 'continuing')
+        && Number.isFinite(floorDb)
+        && frameDb >= floorDb + ALTERNATIVE_ONSET_CONTRAST_DB;
       let selected = 'silence';
       let lastOutput = null;
       let sliceStart = frameStartSamples;
@@ -1846,6 +1885,7 @@ export function makeRecorderHarness({
           sileroEvidence,
           endpointActive,
           floorDb,
+          alternativeOnsetEligible,
         });
         sliceStart += sampleCount;
         // Mirrors Swift adaptiveEndpointVote: only Silero (normal lock) and fresh whisper witnesses vote.
@@ -1871,13 +1911,82 @@ export function makeRecorderHarness({
       if (lastOutput.phase === 'idle') {
         this.adaptiveProtectedSourceSpans.length = 0;
       }
-      return selected;
+      // The rescue applies to the callback's selected vote, so qualification and the Test quiet veto still run.
+      // Eligibility mirrors Swift withinUtteranceContext: speechActive or endPending, never onsetPending.
+      const rescueEligible = this.endpoint.state === 'speechActive' || this.endpoint.state === 'endPending';
+      return this.applyAdaptiveRescue({
+        detected: selected,
+        callbackDb: frameDb,
+        startSamples: frameStartSamples,
+        endSamples: frameStartSamples + frameSamples,
+        shadowEvidence,
+        shadowFloorDb: floorDb,
+        didReanchor,
+        utteranceOpen: endpointActive,
+        rescueEligible,
+      });
+    },
+
+    // Mirrors Swift applyAdaptiveRescue. A silent whisper callback votes 'continuing' (never 'strong') when
+    // the open utterance is well above the shadow floor and its callback levels still vary in the window.
+    // History is capped, scalar-only, and cleared on idle, discontinuity, reanchor (which also abstains).
+    applyAdaptiveRescue({
+      detected,
+      callbackDb,
+      startSamples,
+      endSamples,
+      shadowEvidence,
+      shadowFloorDb,
+      didReanchor,
+      utteranceOpen,
+      rescueEligible,
+    }) {
+      const history = this.adaptiveRescueLevels;
+      if (!utteranceOpen || !this.adaptiveRescueEnabled) {
+        history.length = 0;
+        return detected;
+      }
+      const last = history[history.length - 1];
+      if ((last !== undefined && last.endSamples !== startSamples)
+        || didReanchor
+        || !Number.isFinite(callbackDb)) {
+        history.length = 0;
+      }
+      if (Number.isFinite(callbackDb)) {
+        if (history.length >= RESCUE_HISTORY_CAPACITY) history.shift();
+        history.push({ endSamples, frameDb: callbackDb });
+      }
+      if (!rescueEligible || didReanchor || !Number.isFinite(callbackDb) || detected !== 'silence') {
+        return detected;
+      }
+      if (shadowEvidence !== 'strong' && shadowEvidence !== 'continuing') return detected;
+      if (!Number.isFinite(shadowFloorDb) || callbackDb < shadowFloorDb + RESCUE_MARGIN_DB) return detected;
+      const windowStart = endSamples - RESCUE_WINDOW_SAMPLES;
+      let lowestDb = Infinity;
+      let highestDb = -Infinity;
+      for (const level of history) {
+        if (level.endSamples > windowStart && level.endSamples <= endSamples) {
+          lowestDb = Math.min(lowestDb, level.frameDb);
+          highestDb = Math.max(highestDb, level.frameDb);
+        }
+      }
+      if (highestDb - lowestDb < RESCUE_SPREAD_DB) return detected;
+      this.adaptiveRescueAttempted = true;
+      return 'continuing';
+    },
+
+    clearAdaptiveRescueHistory() {
+      this.adaptiveRescueLevels.length = 0;
     },
 
     drive(frameDb, frameDuration = recorderFrameDuration, {
       highBandRatioDb = null,
       sileroProbability = null,
       sileroProbabilities = [],
+      // Replay-only: an already-classified recorded decision (see recordedSileroDecision). It is
+      // used as the callback's model verdict without smoothing, so it cannot be combined with raw
+      // probabilities.
+      sileroDecision = null,
       adaptiveSubframes = null,
       // Raw normalized PCM for this frame. Synthetic fixtures without it use constant amplitude at
       // the frame's dB, so each window's mean square equals the frame's linear energy.
@@ -1894,17 +2003,32 @@ export function makeRecorderHarness({
       if (sileroProbability !== null && sileroProbability !== undefined) {
         probabilities.push(sileroProbability);
       }
+      const hasRecordedDecision = sileroDecision !== null && sileroDecision !== undefined;
+      if (hasRecordedDecision) {
+        if (probabilities.length > 0) {
+          throw new Error('sileroDecision is mutually exclusive with raw Silero probabilities');
+        }
+        if (!this.isModelBacked()) {
+          throw new Error('sileroDecision requires a model-backed VAD source');
+        }
+        if (!['silence', 'continuing', 'strong'].includes(sileroDecision.evidence)) {
+          throw new Error(`sileroDecision has unknown evidence: ${sileroDecision.evidence}`);
+        }
+      }
       // A non-finite probability is a model fault. Adaptive falls back before this frame
       // is consumed, so the frame reaches the DSP gate exactly once.
       if (this.isAdaptiveEvidenceSource()
         && probabilities.some(probability => !Number.isFinite(probability))) {
         this.fallBackAdaptiveToDsp();
       }
-      if (this.isModelBacked()) {
+      if (hasRecordedDecision) {
+        this.latestSileroDecision = sileroDecision;
+      } else if (this.isModelBacked()) {
         this.latestSileroDecision = this.sileroEvidenceProcessor.consumeMany(probabilities);
       }
       // Adaptive and Test run the DSP gate as a shadow first, as Swift does. It owns priming and floor
-      // tracking, and its finite floor feeds the whisper detector. Its votes never reach the endpoint.
+      // tracking, and its finite floor feeds the whisper detector. Its votes never count as evidence;
+      // its floor and strong or continuing vote only gate the alternative onset path.
       let shadowOutput = null;
       if (this.isAdaptiveEvidenceSource()) {
         shadowOutput = this.gate.process(frameDb, frameDuration, {
@@ -1921,6 +2045,8 @@ export function makeRecorderHarness({
           highBandRatioDb,
           adaptiveSubframes,
           floorDb: shadowOutput.floorDb,
+          shadowEvidence: shadowOutput.evidence,
+          didReanchor: shadowOutput.didReanchor,
         });
       }
       const adjacentStepDb = previousFrameDb === null
@@ -2262,10 +2388,12 @@ export function makeRecorderHarness({
           frameDuration,
         });
       }
-      let qualificationState = this.isModelBacked()
+      // Mirrors Swift: qualification runs whenever a gate output exists. That is DSP, and Adaptive/Test
+      // through their shadow DSP gate. Silero-only has no gate output, so it is skipped with state null.
+      let qualificationState = gateOutput === null
         ? null
         : this.utteranceRelativeResetEnabled ? 'establishing' : 'disabled';
-      if (this.endpointMachineEnabled && !this.isModelBacked()) {
+      if (this.endpointMachineEnabled && gateOutput !== null) {
         const qualification = this.qualifyEndpointEvidence(
           endpointEvidence,
           output.evidence,

@@ -35,6 +35,8 @@ function makeHarness({
   endpointMachineEnabled = true,
   minChunkSamples = 0,
   minSpeechSamples = 0,
+  vadSource = 'adaptive',
+  gateConfig = { mode: 'static', staticRms: 0.025 },
   onEvent,
 } = {}) {
   return makeRecorderHarness({
@@ -51,9 +53,9 @@ function makeHarness({
     minChunkSamples,
     minSpeechSamples,
     maxNoiseSamples: 6 * 16_000,
-    gateConfig: { mode: 'static', staticRms: 0.025 },
+    gateConfig,
     recorderConfig: {
-      vadSource: 'adaptive',
+      vadSource,
       sileroStartThreshold: 0.45,
       sileroStopThreshold: 0.30,
       sileroSmoothingSteps: 1,
@@ -133,6 +135,263 @@ function stopHarness(harness, events) {
   harness.end({ flush: true });
   return events.slice(firstStopEventIndex);
 }
+
+// Open-utterance rescue: a silent whisper callback votes 'continuing' only inside an open utterance
+// (speechActive or endPending) whose levels sit well above the shadow floor and still vary. drive()
+// returns { frameRecord, ... }; the helpers below return frameRecord, which carries wcHold on the
+// callbacks the rescue voted on.
+describe('adaptive open-utterance rescue', () => {
+  const WEAK_SILERO = 0.1;
+  // The shadow DSP gate needs an adaptive floor: a static threshold sits far above whisper levels.
+  const ADAPTIVE_GATE = { mode: 'adaptive', adaptiveAbsoluteSpeechFloorDb: -80 };
+
+  // Level and high-band ratio alternate every 40 ms: a varied whisper spectrum. The levels default to
+  // -62/-70 dB; a caller passes its own pair.
+  function whisperFrame(harness, index, { upperDb = -62, lowerDb = -70 } = {}) {
+    const upperHalf = Math.floor(index / 4) % 2 === 1;
+    return harness.drive(upperHalf ? upperDb : lowerDb, FRAME_SECONDS, {
+      highBandRatioDb: upperHalf ? -16 : -8,
+      sileroProbability: WEAK_SILERO,
+    }).frameRecord;
+  }
+
+  // Constant level and a flat high-band ratio: a steady fan or hiss with no variation to rescue.
+  function flatFrame(harness) {
+    return harness.drive(-66, FRAME_SECONDS, {
+      highBandRatioDb: -8,
+      sileroProbability: WEAK_SILERO,
+    }).frameRecord;
+  }
+
+  // Whisper at the utterance level: -28/-22 dB against the -20 dB speech reference. Every callback stays
+  // within utteranceResetMarginDb (12 dB) of the reference, which descends at most 1 dB/s (3 dB over the
+  // 3 s), so qualification keeps the rescued votes.
+  const NEAR_REFERENCE_WHISPER = { upperDb: -22, lowerDb: -28 };
+  // Quiet whisper at -62/-70 dB: the nearer level sits about 42 dB under the reference, past the margin.
+  const FAR_REFERENCE_WHISPER = { upperDb: -62, lowerDb: -70 };
+
+  for (const vadSource of ['adaptive', 'test']) {
+    it(`${vadSource}: a confirmed start survives 3 s of varying whisper with weak Silero`, () => {
+      const harness = makeHarness({ vadSource, gateConfig: ADAPTIVE_GATE });
+      quiet(harness, 30);
+      speech(harness, 80);
+      assert.equal(harness.endpoint.state, 'speechActive', 'the start must be confirmed first');
+      let rescued = 0;
+      for (let index = 0; index < 300; index += 1) {
+        if (whisperFrame(harness, index, NEAR_REFERENCE_WHISPER).wcHold === true) rescued += 1;
+      }
+      assert.ok(rescued > 0, 'the rescue must vote on some whisper callbacks');
+      assert.equal(harness.endpoint.state, 'speechActive', 'the utterance must stay open through the whisper');
+    });
+
+    it(`${vadSource}: a rescued whisper vote more than utteranceResetMarginDb below the reference is stripped`, () => {
+      const harness = makeHarness({ vadSource, gateConfig: ADAPTIVE_GATE });
+      quiet(harness, 30);
+      speech(harness, 80);
+      assert.ok(
+        harness.utteranceLevelReferenceDb - FAR_REFERENCE_WHISPER.upperDb > harness.utteranceResetMarginDb,
+        'the whisper must sit beyond the reset margin below the reference',
+      );
+      let rescued = 0;
+      for (let index = 0; index < 300; index += 1) {
+        if (whisperFrame(harness, index, FAR_REFERENCE_WHISPER).wcHold === true) rescued += 1;
+      }
+      assert.ok(rescued > 0, 'the rescue must vote before qualification strips the vote');
+      assert.notEqual(harness.endpoint.state, 'speechActive', 'stripped votes must not hold the utterance open');
+    });
+  }
+
+  it('adaptive: the rescue never votes from idle or onsetPending', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    quiet(harness, 20);
+    // 40 ms of whisper is below the 70 ms onset, so the endpoint can only be idle or onsetPending.
+    for (let index = 0; index < 4; index += 1) {
+      const record = whisperFrame(harness, index);
+      assert.notEqual(record.wcHold, true, `callback ${index} is idle or onsetPending and must not rescue`);
+      assert.ok(['idle', 'onsetPending'].includes(harness.endpoint.state), 'the endpoint must not be speechActive');
+    }
+  });
+
+  it('adaptive: a flat fan after speech loses the rescue and reaches the endpoint without a reanchor or cap', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    quiet(harness, 30);
+    speech(harness, 80);
+    let rescuedAfter500Ms = 0;
+    // 2.5 s of flat fan: the first 500 ms may still vote, after that the rescue must not.
+    for (let index = 0; index < 250; index += 1) {
+      const record = flatFrame(harness);
+      if (index >= 50 && record.wcHold === true) rescuedAfter500Ms += 1;
+    }
+    assert.equal(rescuedAfter500Ms, 0, 'a flat fan must lose the rescue within 500 ms');
+    assert.equal(harness.endpoint.state, 'idle', 'the utterance must reach its endpoint within 2.5 s');
+  });
+
+  // Guard parameters, driven straight through applyAdaptiveRescue. Callbacks are contiguous 800-sample
+  // (50 ms) steps over a shadow floor of -70 dB, so the margin line is -62 dB and the 500 ms window
+  // holds 10 callbacks.
+  const RESCUE_FLOOR_DB = -70;
+  const RESCUE_STEP_SAMPLES = 800;
+  const RESCUE_DEFAULTS = {
+    detected: 'silence',
+    callbackDb: -61.25,
+    startSamples: 0,
+    endSamples: RESCUE_STEP_SAMPLES,
+    shadowEvidence: 'continuing',
+    shadowFloorDb: RESCUE_FLOOR_DB,
+    didReanchor: false,
+    utteranceOpen: true,
+    rescueEligible: true,
+  };
+
+  function callRescue(harness, overrides) {
+    return harness.applyAdaptiveRescue({ ...RESCUE_DEFAULTS, ...overrides });
+  }
+
+  // Appends one contiguous callback; cursor.next is the sample where the next callback starts.
+  function stepRescue(harness, cursor, callbackDb, overrides = {}) {
+    const startSamples = cursor.next;
+    const endSamples = startSamples + RESCUE_STEP_SAMPLES;
+    cursor.next = endSamples;
+    return callRescue(harness, { callbackDb, startSamples, endSamples, ...overrides });
+  }
+
+  it('margin: a callback 7.9 dB above the floor does not vote, and 8.0 dB does', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    const cursor = { next: 0 };
+    assert.equal(stepRescue(harness, cursor, -67.5), 'silence', 'the seed is below the margin');
+    assert.equal(stepRescue(harness, cursor, -62.1), 'silence', 'floor + 7.9 dB is inside the margin');
+    assert.equal(stepRescue(harness, cursor, -62), 'continuing', 'floor + 8 dB clears the margin');
+  });
+
+  it('spread: 4.75 dB of level variation does not vote, and 5.0 dB does', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    const cursor = { next: 0 };
+    assert.equal(stepRescue(harness, cursor, -66.25), 'silence', 'the seed is below the margin');
+    assert.equal(stepRescue(harness, cursor, -61.5), 'silence', 'a 4.75 dB spread is below 5 dB');
+    assert.equal(stepRescue(harness, cursor, -61.25), 'continuing', 'a 5.0 dB spread votes');
+  });
+
+  it('window: a level older than 500 ms no longer counts toward the spread', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    const cursor = { next: 0 };
+    assert.equal(stepRescue(harness, cursor, -66.25), 'silence');
+    // Callback k ends at 800 * k samples. The seed (end 800) is inside the window through k = 10 (end 8000).
+    for (let index = 2; index <= 10; index += 1) {
+      assert.equal(stepRescue(harness, cursor, -61.25), 'continuing', `callback ${index} is inside the window`);
+    }
+    assert.equal(stepRescue(harness, cursor, -61.25), 'silence', 'the seed has left the 500 ms window');
+  });
+
+  it('gap: a discontinuous callback clears the history and restarts the window', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    const cursor = { next: 0 };
+    stepRescue(harness, cursor, -66.25);
+    assert.equal(
+      callRescue(harness, { callbackDb: -61.25, startSamples: 5_000, endSamples: 5_800 }),
+      'silence',
+      'the callback after a gap cannot use the seed before it',
+    );
+    assert.equal(harness.adaptiveRescueLevels.length, 1, 'only the discontinuous callback remains');
+  });
+
+  it('reanchor: the reanchor callback abstains and restarts the history', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    const cursor = { next: 0 };
+    stepRescue(harness, cursor, -66.25);
+    assert.equal(stepRescue(harness, cursor, -61.25, { didReanchor: true }), 'silence', 'a reanchor abstains');
+    assert.equal(harness.adaptiveRescueLevels.length, 1, 'the history restarts at the reanchor callback');
+    assert.equal(stepRescue(harness, cursor, -61.25), 'silence', 'the seed before the reanchor is gone');
+  });
+
+  it('non-finite callback or floor abstains, and a non-finite callback is not recorded', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    const cursor = { next: 0 };
+    stepRescue(harness, cursor, -66.25);
+    assert.equal(stepRescue(harness, cursor, NaN), 'silence', 'a NaN callback abstains');
+    assert.equal(harness.adaptiveRescueLevels.length, 0, 'a NaN callback clears the history and is not recorded');
+    stepRescue(harness, cursor, -66.25);
+    assert.equal(
+      stepRescue(harness, cursor, -61.25, { shadowFloorDb: NaN }),
+      'silence',
+      'a NaN floor abstains',
+    );
+    assert.equal(
+      stepRescue(harness, cursor, -61.25, { shadowFloorDb: null }),
+      'silence',
+      'a missing floor abstains',
+    );
+  });
+
+  it('closed utterance: an idle callback clears the history and abstains', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    const cursor = { next: 0 };
+    stepRescue(harness, cursor, -66.25);
+    assert.equal(stepRescue(harness, cursor, -61.25, { utteranceOpen: false }), 'silence');
+    assert.equal(harness.adaptiveRescueLevels.length, 0, 'an idle callback clears the history');
+  });
+
+  it('onsetPending: the callback is recorded but cannot vote, and the next eligible callback sees it', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    const cursor = { next: 0 };
+    stepRescue(harness, cursor, -66.25);
+    assert.equal(stepRescue(harness, cursor, -61.25, { rescueEligible: false }), 'silence');
+    assert.equal(harness.adaptiveRescueLevels.length, 2, 'the open-utterance history still records the callback');
+    assert.equal(stepRescue(harness, cursor, -61.25), 'continuing', 'the recorded callback counts toward the spread');
+  });
+
+  it('shadow: a silent shadow DSP vote does not rescue', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    const cursor = { next: 0 };
+    stepRescue(harness, cursor, -66.25);
+    assert.equal(stepRescue(harness, cursor, -61.25, { shadowEvidence: 'silence' }), 'silence');
+  });
+
+  it('history is capped at 64 callbacks', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    const cursor = { next: 0 };
+    for (let index = 0; index < 100; index += 1) {
+      stepRescue(harness, cursor, index % 2 === 0 ? -61.25 : -66.25);
+    }
+    assert.equal(harness.adaptiveRescueLevels.length, 64);
+  });
+
+  it('test: a quiet override vetoes the rescue vote, so the utterance still closes', () => {
+    const harness = makeHarness({ vadSource: 'test', gateConfig: ADAPTIVE_GATE });
+    // The quiet threshold sits above every whisper level, so each whisper frame is quiet and overrides
+    // the rescue's vote to silence. The rescue is still attempted, so wcHold stays true.
+    harness.computePauseQuietThresholdDb = () => -40;
+    quiet(harness, 30);
+    speech(harness, 80);
+    let attempted = 0;
+    for (let index = 0; index < 400; index += 1) {
+      if (whisperFrame(harness, index).wcHold === true) attempted += 1;
+    }
+    assert.ok(attempted > 0, 'the rescue must still be attempted, so the veto is what decides the vote');
+    assert.equal(harness.endpoint.state, 'idle', 'the quiet veto must let the endpoint close');
+  });
+
+  it('test: a flat fan after speech loses the rescue and reaches the endpoint within 3 s', () => {
+    const harness = makeHarness({ vadSource: 'test', gateConfig: ADAPTIVE_GATE });
+    quiet(harness, 30);
+    speech(harness, 80);
+    let rescuedAfter500Ms = 0;
+    for (let index = 0; index < 300; index += 1) {
+      const record = flatFrame(harness);
+      if (index >= 50 && record.wcHold === true) rescuedAfter500Ms += 1;
+    }
+    assert.equal(rescuedAfter500Ms, 0, 'a flat fan must lose the rescue within 500 ms');
+    assert.equal(harness.endpoint.state, 'idle', 'the utterance must reach its endpoint within 3 s');
+  });
+
+  it('silero: the rescue never runs, so whisper-shaped frames leave no hold and the endpoint stays idle', () => {
+    const harness = makeHarness({ vadSource: 'silero', gateConfig: ADAPTIVE_GATE });
+    quiet(harness, 20);
+    for (let index = 0; index < 60; index += 1) {
+      assert.notEqual(whisperFrame(harness, index).wcHold, true, `frame ${index} must not carry a rescue hold`);
+    }
+    assert.equal(harness.endpoint.state, 'idle');
+  });
+});
 
 describe('adaptive continuous coverage: pauses and onsets', () => {
   it('live: a confirmed pause splits at the new onset minus pre-roll, and the stop delivers the rest', () => {
@@ -396,6 +655,136 @@ describe('adaptive continuous coverage: nonzero minimums', () => {
       [firstCut, total, NON_DISK_REMAINDER],
     ]);
   });
+});
+
+describe('adaptive open-utterance rescue: state boundaries', () => {
+  const WEAK_SILERO = 0.1;
+  const ADAPTIVE_GATE = { mode: 'adaptive', adaptiveAbsoluteSpeechFloorDb: -80 };
+
+  // Same varied whisper spectrum as the rescue suite above.
+  function whisperFrame(harness, index) {
+    const upperHalf = Math.floor(index / 4) % 2 === 1;
+    return harness.drive(upperHalf ? -62 : -70, FRAME_SECONDS, {
+      highBandRatioDb: upperHalf ? -16 : -8,
+      sileroProbability: WEAK_SILERO,
+    }).frameRecord;
+  }
+
+  // Same whisper levels with no Silero probability, so the callback is DSP-only once fallback has switched.
+  function dspWhisperFrame(harness, index) {
+    const upperHalf = Math.floor(index / 4) % 2 === 1;
+    return harness.drive(upperHalf ? -62 : -70, FRAME_SECONDS, {
+      highBandRatioDb: upperHalf ? -16 : -8,
+    }).frameRecord;
+  }
+
+  function flatFrame(harness) {
+    return harness.drive(-66, FRAME_SECONDS, {
+      highBandRatioDb: -8,
+      sileroProbability: WEAK_SILERO,
+    }).frameRecord;
+  }
+
+  it('endPending: one speech callback does not resume the utterance, and sustained speech does', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    speech(harness, 80);
+    quiet(harness, 15);
+    assert.equal(harness.endpoint.state, 'endPending', 'the pause must enter endPending first');
+    speech(harness, 1);
+    assert.notEqual(harness.endpoint.state, 'speechActive', 'a single callback must not resume');
+    speech(harness, 15);
+    assert.equal(harness.endpoint.state, 'speechActive', 'sustained speech must resume');
+  });
+
+  it('merge: a below-minimum utterance that closes clears the rescue history', () => {
+    const harness = makeHarness({ minSpeechSamples: 1_600, gateConfig: ADAPTIVE_GATE });
+    speech(harness, 8);
+    for (let index = 0; index < 6; index += 1) whisperFrame(harness, index);
+    assert.ok(harness.adaptiveRescueLevels.length > 0, 'the open utterance must collect rescue history');
+    quiet(harness, 150);
+    assert.equal(harness.endpoint.state, 'idle', 'the short utterance must close');
+    assert.equal(harness.adaptiveRescueLevels.length, 0, 'the merge boundary must clear the history');
+  });
+
+  it('fallback: switching to DSP clears the rescue history, and the DSP callbacks never rescue', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    speech(harness, 80);
+    for (let index = 0; index < 30; index += 1) whisperFrame(harness, index);
+    assert.ok(harness.adaptiveRescueLevels.length > 0, 'the open whisper must collect history before fallback');
+    harness.drive(-62, FRAME_SECONDS, { highBandRatioDb: -16, sileroProbability: Number.NaN });
+    harness.drive(-62, FRAME_SECONDS, { highBandRatioDb: -16, sileroProbability: Number.NaN });
+    assert.equal(harness.effectiveVADSource, 'adaptive_fallback_dsp');
+    assert.equal(harness.adaptiveRescueLevels.length, 0, 'fallback must clear the history');
+    for (let index = 0; index < 30; index += 1) {
+      assert.notEqual(dspWhisperFrame(harness, index).wcHold, true, `DSP callback ${index} must not rescue`);
+    }
+  });
+
+  it('60 s cap: the rescue cannot extend an open utterance past the continuous cap', () => {
+    const events = [];
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE, onEvent: event => events.push(event) });
+    speech(harness, 80);
+    let index = 0;
+    while (harness.sessionElapsedSamples < CAP_SAMPLES + 3_200) {
+      whisperFrame(harness, index);
+      index += 1;
+    }
+    assert.deepEqual(spans(events)[0], [0, CAP_SAMPLES, CAP_REASON], 'the cap must force the first send at exactly 60 s');
+  });
+
+  it('adaptive: a flat fan after speech reaches idle at the 1 s profile pause, not at a reanchor or cap', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    quiet(harness, 30);
+    speech(harness, 80);
+    let frames = 0;
+    while (harness.endpoint.state !== 'idle' && frames < 400) {
+      flatFrame(harness);
+      frames += 1;
+    }
+    assert.equal(harness.endpoint.state, 'idle', 'the flat fan must reach idle');
+    const idleMs = frames * FRAME_MS;
+    assert.ok(idleMs >= 1_000 && idleMs <= 1_600, `idle after ${idleMs} ms must sit at the 1 s pause plus the 500 ms rescue window`);
+  });
+
+  // Silence at -70 dB sits above the -80 dB floor clamp, so the floor leaves its init clamp and the
+  // 8 s stuck-run timer is the only reanchor source. Flat strong speech keeps the machine out of idle.
+  it('reanchor timer: a flat speech run reanchors at the 8 s stuck-run timer, not the init clamp', () => {
+    const harness = makeHarness({ gateConfig: ADAPTIVE_GATE });
+    for (let index = 0; index < 40; index += 1) {
+      harness.drive(-70, FRAME_SECONDS, { highBandRatioDb: -8, sileroProbability: SILENCE_PROBABILITY });
+    }
+    const silenceEndSamples = harness.sessionElapsedSamples;
+    let reanchorMs = -1;
+    for (let index = 0; index < 1_300 && reanchorMs < 0; index += 1) {
+      const before = harness.reanchorEventCount;
+      harness.drive(-50, FRAME_SECONDS, { highBandRatioDb: -8, sileroProbability: SPEECH_PROBABILITY });
+      if (harness.reanchorEventCount > before) {
+        reanchorMs = (harness.sessionElapsedSamples - silenceEndSamples) / 16;
+      }
+    }
+    assert.ok(reanchorMs >= 0, 'the 8 s timer must reanchor during 13 s of flat speech');
+    assert.ok(reanchorMs >= 7_950 && reanchorMs <= 8_200, `the reanchor at ${reanchorMs} ms must come from the 8 s timer`);
+  });
+
+  for (const vadSource of ['adaptive', 'test']) {
+    it(`${vadSource}: qualification strips a rescued vote more than the reset margin below an established reference`, () => {
+      // Each call gets a fresh harness: a qualification call updates the reference it reads.
+      const establishedHarness = () => {
+        const harness = makeHarness({ vadSource, gateConfig: ADAPTIVE_GATE });
+        harness.utteranceReferenceEstablished = true;
+        harness.utteranceLevelReferenceDb = -50;
+        return harness;
+      };
+      const margin = establishedHarness().utteranceResetMarginDb;
+      const stripped = establishedHarness()
+        .qualifyEndpointEvidence('continuing', 'continuing', -50 - margin - 1, 800, FRAME_SECONDS, 'speechActive');
+      assert.equal(stripped.evidence, 'ambiguous');
+      assert.equal(stripped.state, 'stripped');
+      const kept = establishedHarness()
+        .qualifyEndpointEvidence('continuing', 'continuing', -50 - margin + 1, 800, FRAME_SECONDS, 'speechActive');
+      assert.equal(kept.evidence, 'continuing', 'a vote within the margin must pass qualification');
+    });
+  }
 });
 
 describe('adaptive continuous coverage: short and empty stops', () => {

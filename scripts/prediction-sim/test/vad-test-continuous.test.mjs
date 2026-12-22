@@ -174,13 +174,14 @@ function stopHarness(harness, events) {
 
 // A decided pause: the decision is the first frame whose silence run reaches 2,400 ms, counted from
 // the run start. The chunk ends 6,400 samples before that decision. `slackSamples` allows one callback
-// of lateness when callbacks are longer than a frame.
-function assertTestCut(emission, runStart, label, slackSamples = 0) {
+// of lateness when callbacks are longer than a frame. `pauseSamples` overrides the 2,400 ms decision
+// only for a case whose qualification legitimately moves it.
+function assertTestCut(emission, runStart, label, slackSamples = 0, pauseSamples = PAUSE_SAMPLES) {
   assert.ok(emission, `${label}: the pause must finalize`);
   const lag = emission.emittedAtSample - runStart;
   assert.ok(
-    lag >= PAUSE_SAMPLES && lag <= PAUSE_SAMPLES + slackSamples,
-    `${label}: decision must come ${PAUSE_SAMPLES / 16} ms into the silence run, got ${lag / 16} ms`,
+    lag >= pauseSamples && lag <= pauseSamples + slackSamples,
+    `${label}: decision must come ${pauseSamples / 16} ms into the silence run, got ${lag / 16} ms`,
   );
   assert.equal(emission.r, CUT_REASON, `${label}: the cut is labelled endpoint`);
   assert.equal(
@@ -562,7 +563,9 @@ describe('test continuous coverage: evidence, noise and soft speech', () => {
     assertTestCut(cut, quietStart, 'click');
   });
 
-  it('soft speech inside a pause restarts the silence run; the decision is 2,400 ms after the soft speech', () => {
+  // Follows Swift-parity qualification, which decides this pause at 1,900 ms. Rescue is not the cause:
+  // the value is 1,900 ms with rescue on or off, and 2,400 ms only with qualification off.
+  it('soft speech inside a pause restarts the silence run; the decision is 1,900 ms after the soft speech', () => {
     const events = [];
     const harness = makeHarness({ onEvent: event => events.push(event) });
     speech(harness, 80);
@@ -572,7 +575,7 @@ describe('test continuous coverage: evidence, noise and soft speech', () => {
     const runStart = softStart + 3_200;
     quiet(harness, QUIET_FRAMES);
     const [cut] = emitEvents(events);
-    assertTestCut(cut, runStart, 'soft speech');
+    assertTestCut(cut, runStart, 'soft speech', 0, 1_900 * 16);
     assert.ok(cut.sourceEndSample > runStart, 'the cut must not land inside the soft speech');
     assert.deepEqual(spans(events), [[0, cut.sourceEndSample, CUT_REASON]]);
   });

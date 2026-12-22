@@ -182,6 +182,7 @@ final class StreamingChunkSplitterTelemetry: @unchecked Sendable, VADTelemetrySi
                 if let candidateStart = frame.adaptiveCandidateStartSample { item["acs"] = candidateStart }
                 if let floorDb = frame.shadowDspFloorDb, floorDb.isFinite { item["sfl"] = floorDb }
                 if let evidence = frame.shadowDspEvidence { item["se"] = evidence }
+                if frame.adaptiveRescueAttempted == true { item["wcHold"] = true }
                 return item
             }
         ]
@@ -226,6 +227,7 @@ final class StreamingChunkSplitterTelemetry: @unchecked Sendable, VADTelemetrySi
                 if let candidateStart = frame.adaptiveCandidateStartSample { item["acs"] = candidateStart }
                 if let floorDb = frame.shadowDspFloorDb, floorDb.isFinite { item["sfl"] = floorDb }
                 if let evidence = frame.shadowDspEvidence { item["se"] = evidence }
+                if frame.adaptiveRescueAttempted == true { item["wcHold"] = true }
                 return item
             }
             let trimHistory = historicalSnapshot.count - historyCount

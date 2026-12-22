@@ -109,6 +109,7 @@ function makeAdaptiveHarness({
   endpointSilenceMs = 900,
   maxNoiseSamples,
   gateConfig = {},
+  recorderConfig = {},
   onFrame,
 } = {}) {
   return makeRecorderHarness({
@@ -124,6 +125,7 @@ function makeAdaptiveHarness({
     minSpeechSamples: 0,
     ...(maxNoiseSamples === undefined ? {} : { maxNoiseSamples }),
     onFrame,
+    recorderConfig,
     gateConfig: {
       adaptiveDeltaDb: 10,
       adaptiveContinuationDeltaDb: 6,
@@ -624,6 +626,7 @@ describe('VAD telemetry replay and fixtures', () => {
           sileroEvidence: frame.evidence ?? null,
           endpointActive: frame.endpointActive ?? false,
           floorDb: frame.floor ?? null,
+          alternativeOnsetEligible: frame.alternativeEligible ?? false,
         });
         timeline.index += 1;
         return output;
@@ -982,6 +985,242 @@ describe('VAD telemetry replay and fixtures', () => {
       });
       assert.equal(invalidTiming.supported, false);
       assert.equal(invalidTiming.phase, 'idle');
+    });
+
+    // Alternative onset (default-off per callback). Eligibility comes from the recorder; these
+    // cases pin the detector side. Expected values are derived from the code, not from a run.
+    // Lobe means of -3 and -7 differ by 4 dB: short of the 6 dB witness, enough for the alternative.
+    function onsetIndexOf(outputs) {
+      return outputs.findIndex((output) => output.confirmedOnsetStartSeconds !== null);
+    }
+
+    it('confirms a 4 dB two-lobe whisper within 200 ms only when eligible', () => {
+      const eligible = feed(new VADWhisperDetector(), { index: 0 }, evolvingPattern(10, { ratios: [-3, -7], alternativeEligible: true }));
+      const onset = onsetIndexOf(eligible);
+      assert.ok(onset >= 0, 'expected an alternative onset');
+      assert.ok(onset <= 19, `alternative onset should confirm within 200 ms, got frame ${onset}`);
+      assert.equal(eligible[onset].confirmedOnsetStartSeconds, 0);
+      assert.equal(eligible[onset].selectedEvidence, 'strong');
+      assert.equal(eligible[onset].phase, 'whisper');
+      assert.equal(eligible[onset].candidateStartSeconds, null, 'the alternative leaves no pending candidate');
+
+      const ineligible = feed(new VADWhisperDetector(), { index: 0 }, evolvingPattern(10, { ratios: [-3, -7] }));
+      assert.equal(onsetIndexOf(ineligible), -1, 'without eligibility the 4 dB lobes never confirm');
+    });
+
+    it('opens a 6 dB two-lobe whisper strictly earlier through the alternative than the original path', () => {
+      const original = onsetIndexOf(feed(new VADWhisperDetector(), { index: 0 }, evolvingPattern(10, { ratios: [-3, -9] })));
+      const alternative = onsetIndexOf(feed(new VADWhisperDetector(), { index: 0 }, evolvingPattern(10, { ratios: [-3, -9], alternativeEligible: true })));
+      assert.ok(original >= 0, 'original path confirms the 6 dB pattern');
+      assert.ok(alternative >= 0, 'alternative confirms the 6 dB pattern');
+      assert.ok(alternative < original, `alternative frame ${alternative} should precede original frame ${original}`);
+    });
+
+    it('leaves a 3 dB two-lobe whisper unconfirmed even when eligible', () => {
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, evolvingPattern(20, { ratios: [-3, -6], alternativeEligible: true }));
+      assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null && output.phase === 'idle'));
+    });
+
+    it('does not stitch two 100 ms pieces across a 200 ms gap into an alternative onset', () => {
+      const pattern = evolvingPattern(4, { ratios: [-3, -7], alternativeEligible: true });
+      const pieceA = pattern.slice(0, 10);
+      const pieceB = pattern.slice(10, 20);
+      const gap = quiet(20, { floor: testFloorDb, alternativeEligible: true });
+      const outputs = feed(new VADWhisperDetector(), { index: 0 }, [...pieceA, ...gap, ...pieceB]);
+      assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null), 'a gap longer than the bridge splits the run');
+
+      const control = feed(new VADWhisperDetector(), { index: 0 }, evolvingPattern(10, { ratios: [-3, -7], alternativeEligible: true }));
+      assert.ok(onsetIndexOf(control) >= 0, 'the uninterrupted control confirms');
+    });
+
+    it('treats identical inputs the same when eligibility is omitted or explicitly false', () => {
+      const frames = evolvingPattern(10, { ratios: [-3, -7] });
+      const run = (explicitFalse) => {
+        const detector = new VADWhisperDetector();
+        return frames.map((frame, index) => {
+          const input = {
+            sourceOffsetSeconds: index * frameDuration,
+            durationSeconds: frameDuration,
+            frameDb: frame.db,
+            highBandRatioDb: frame.ratio,
+            floorDb: frame.floor,
+          };
+          if (explicitFalse) input.alternativeOnsetEligible = false;
+          return detector.process(input);
+        });
+      };
+      const omitted = run(false);
+      assert.ok(omitted.every((output) => output.confirmedOnsetStartSeconds === null), 'no onset without eligibility');
+      assert.deepEqual(run(true), omitted);
+    });
+
+    it('never starts an alternative onset from flat, identical, impulsive, wind or energy-only input', () => {
+      const eligibleFlag = { alternativeEligible: true, floor: testFloorDb };
+      const cases = {
+        flatLevel: hold(200, -60, { ratio: whisperRatioDb, ...eligibleFlag }),
+        identicalLobes: evolvingPattern(12, { ratios: [whisperRatioDb], ...eligibleFlag }),
+        singleImpulse: [
+          ...hold(20, -66, { ratio: lowBandRatioDb, ...eligibleFlag }),
+          { db: -50, ratio: whisperRatioDb, ...eligibleFlag },
+          ...hold(20, -66, { ratio: lowBandRatioDb, ...eligibleFlag }),
+        ],
+        wind: evolvingPattern(12, { ratios: [lowBandRatioDb], ...eligibleFlag }),
+        energyOnly: Array.from({ length: 200 }, (_, index) => ({
+          db: Math.floor(index / runFrames) % 2 === 0 ? -64 : -54,
+          ratio: -30,
+          ...eligibleFlag,
+        })),
+      };
+      Object.entries(cases).forEach(([name, frames]) => {
+        const outputs = feed(new VADWhisperDetector(), { index: 0 }, frames);
+        assert.ok(outputs.every((output) => output.confirmedOnsetStartSeconds === null && output.phase === 'idle'), name);
+      });
+    });
+
+    it('keeps normal takeover ahead of the alternative path', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      feed(detector, timeline, [{ db: -60, evidence: 'strong', endpointActive: true }]);
+      const outputs = feed(detector, timeline, evolvingPattern(10, { ratios: [-3, -7], alternativeEligible: true, endpointActive: true }));
+      assert.ok(outputs.every((output) => output.phase === 'normal' && output.confirmedOnsetStartSeconds === null));
+    });
+
+    it('hands off a locked run only through the original witness, never the alternative', () => {
+      const handoffOutputs = (ratios) => {
+        const detector = new VADWhisperDetector();
+        const timeline = { index: 0 };
+        feed(detector, timeline, hold(5, -60, { evidence: 'strong' }));
+        return feed(detector, timeline, evolvingPattern(10, { ratios, evidence: 'silence', endpointActive: true, alternativeEligible: true }));
+      };
+
+      const sixDb = handoffOutputs([-3, -9]);
+      const handoff = sixDb.findIndex((output) => output.phase === 'whisper');
+      assert.ok(handoff >= 0, 'expected a handoff from a 6 dB two-lobe whisper');
+      assert.ok((handoff + 1) * frameDuration >= 0.2 - 1e-9, 'handoff needs 200 ms of low evidence');
+      assert.equal(sixDb[handoff].freshVote, true);
+
+      const fourDb = handoffOutputs([-3, -7]);
+      assert.ok(fourDb.every((output) => output.phase === 'normal'), 'a 4 dB pattern cannot hand off');
+    });
+
+    it('holds the alternative during whisper preference and opens it only after expiry', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      const sixDb = feed(detector, timeline, evolvingPattern(10, { ratios: [-3, -9] }));
+      assert.ok(onsetIndexOf(sixDb) >= 0, 'precondition: a 6 dB whisper confirms');
+
+      // 3 s of silence after the last witness keeps preference active.
+      const gap = feed(detector, timeline, quiet(300, { floor: testFloorDb }));
+      assert.equal(gap.at(-1).whisperPreferenceActive, true);
+
+      const held = feed(detector, timeline, evolvingPattern(10, { ratios: [-3, -7], alternativeEligible: true }));
+      assert.ok(held.every((output) => output.confirmedOnsetStartSeconds === null), 'preference blocks the alternative');
+      assert.equal(held.at(-1).whisperPreferenceActive, true);
+
+      // Silence past the five-second expiry clears preference.
+      const expired = feed(detector, timeline, quiet(250, { floor: testFloorDb }));
+      assert.equal(expired.at(-1).whisperPreferenceActive, false);
+
+      const fresh = feed(detector, timeline, evolvingPattern(10, { ratios: [-3, -7], alternativeEligible: true }));
+      assert.ok(onsetIndexOf(fresh) >= 0, 'the alternative opens after preference expires');
+    });
+
+    it('drops a 6 dB candidate across a 150 ms gap so a later 4 dB onset starts after the gap', () => {
+      const detector = new VADWhisperDetector();
+      const timeline = { index: 0 };
+      // 190 ms of 6 dB modulation forms a candidate that does not reach 200 ms.
+      const candidate = feed(detector, timeline, evolvingPattern(10, { ratios: [-3, -9] }).slice(0, 19));
+      assert.equal(candidate.at(-1).phase, 'candidate');
+
+      feed(detector, timeline, quiet(20, { floor: testFloorDb }));
+      const patternStart = timeline.index * frameDuration;
+      const outputs = feed(detector, timeline, evolvingPattern(10, { ratios: [-3, -7], alternativeEligible: true }));
+      const onset = outputs.find((output) => output.confirmedOnsetStartSeconds !== null);
+      assert.ok(onset, 'expected a 4 dB alternative onset after the reset');
+      assert.ok(onset.confirmedOnsetStartSeconds >= patternStart - 1e-9, 'the stale candidate start must not survive the gap');
+    });
+
+    describe('recorder eligibility for alternative onset', () => {
+      // Wraps the detector so each callback's eligibility is observable without a test-only hook.
+      function observeEligibility(harness) {
+        const observed = [];
+        const detector = harness.whisperDetector;
+        const processOriginal = detector.process.bind(detector);
+        detector.process = (input) => {
+          observed.push(input.alternativeOnsetEligible);
+          return processOriginal(input);
+        };
+        return observed;
+      }
+
+      function adaptiveRecorder() {
+        return makeAdaptiveHarness({ recorderConfig: { vadSource: 'adaptive' } });
+      }
+
+      it('grants eligibility while the endpoint is onsetPending', () => {
+        const harness = adaptiveRecorder();
+        const observed = observeEligibility(harness);
+        prefillAmbient(harness);
+        harness.endpoint.state = 'onsetPending';
+        const before = observed.length;
+        harness.drive(-40, frameDuration, { highBandRatioDb: whisperRatioDb });
+        const callback = observed.slice(before);
+        assert.ok(callback.length > 0, 'the adaptive detector ran');
+        assert.ok(callback.every((value) => value === true));
+      });
+
+      it('gives every slice of a short onsetPending callback the eligibility fixed at its start', () => {
+        const harness = adaptiveRecorder();
+        const observed = observeEligibility(harness);
+        prefillAmbient(harness);
+        harness.endpoint.state = 'onsetPending';
+        const adaptiveSubframes = [0, 1, 2, 3].map(() => ({ sampleCount: 40, frameDb: -40, highBandRatioDb: whisperRatioDb }));
+        const before = observed.length;
+        harness.drive(-40, frameDuration, { highBandRatioDb: whisperRatioDb, adaptiveSubframes });
+        const callback = observed.slice(before);
+        assert.equal(callback.length, 4);
+        assert.ok(callback.every((value) => value === true));
+      });
+
+      it('withholds eligibility from every slice of a callback that starts in endPending', () => {
+        const harness = adaptiveRecorder();
+        const observed = observeEligibility(harness);
+        prefillAmbient(harness);
+        harness.endpoint.state = 'endPending';
+        const adaptiveSubframes = [0, 1, 2, 3].map(() => ({ sampleCount: 40, frameDb: -40, highBandRatioDb: whisperRatioDb }));
+        const before = observed.length;
+        harness.drive(-40, frameDuration, { highBandRatioDb: whisperRatioDb, adaptiveSubframes });
+        const callback = observed.slice(before);
+        assert.equal(callback.length, 4);
+        assert.ok(callback.every((value) => value === false));
+      });
+
+      it('confirms a cold whisper start through the real endpoint machine on an eligible idle callback', () => {
+        const harness = adaptiveRecorder();
+        const calls = [];
+        const detector = harness.whisperDetector;
+        const processOriginal = detector.process.bind(detector);
+        detector.process = (input) => {
+          calls.push({ eligible: input.alternativeOnsetEligible });
+          return processOriginal(input);
+        };
+        primeFloorAt(harness, -66);
+        for (let index = 0; index < 300; index += 1) harness.drive(-66, frameDuration);
+        assert.equal(harness.endpoint.state, 'idle');
+
+        const steps = [];
+        for (const frame of evolvingPattern(10, { ratios: [whisperRatioDb, -7] })) {
+          const before = harness.endpoint.state;
+          const start = calls.length;
+          harness.drive(frame.db, frameDuration, { highBandRatioDb: frame.ratio });
+          steps.push({ before, after: harness.endpoint.state, eligible: calls.slice(start).map((call) => call.eligible) });
+        }
+
+        const starts = steps.filter((step) => step.before === 'idle' && step.after !== 'idle');
+        assert.ok(starts.length > 0, 'the whisper pattern starts an utterance from idle');
+        assert.ok(starts[0].eligible.length > 0 && starts[0].eligible.every((value) => value === true),
+          'the callback that leaves idle was eligible for the alternative onset');
+      });
     });
   });
 

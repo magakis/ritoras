@@ -174,6 +174,10 @@ export const VAD_WHISPER_MIN_LEG_S = 0.04;
 export const VAD_WHISPER_MIN_LEGS = 2;
 export const VAD_WHISPER_ONSET_CONFIRM_S = 0.20;
 export const VAD_WHISPER_PREFERENCE_EXPIRY_S = 5.0;
+// Alternative onset (default-off per callback). Mirrors Swift VADWhisperDetector: a contiguous
+// supported run of this length confirms in the same callback with a relaxed high-band spread.
+export const VAD_WHISPER_ALTERNATIVE_ONSET_SUPPORT_S = 0.16;
+export const VAD_WHISPER_ALTERNATIVE_SPECTRAL_SPREAD_DB = 4.0;
 // With a supplied floor, the ceiling gate is replaced by a joint witness: elevated samples
 // sit at least PEAK_CONTRAST_DB above the floor. LOW_EVIDENCE_HANDOFF_S is the uninterrupted
 // low-Silero time a locked normal run needs before it may hand off to whisper.
@@ -273,6 +277,7 @@ export class VADWhisperDetector {
     sileroEvidence = null,
     endpointActive = false,
     floorDb = null,
+    alternativeOnsetEligible = false,
   }) {
     if (!Number.isFinite(sourceOffsetSeconds) || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
       this.resetState();
@@ -350,6 +355,7 @@ export class VADWhisperDetector {
     let witness = this.isWitness(supported, end, required);
     let selected = 'silence';
     let confirmedOnset = null;
+    let alternativeConfirmed = false;
 
     if (this.whisperActive) {
       if (witness) this.lastWitnessSeconds = end;
@@ -359,6 +365,8 @@ export class VADWhisperDetector {
         this.whisperActive = false;
       }
     } else {
+      // A candidate carried from an earlier callback blocks the alternative path.
+      const hadCandidateBefore = this.candidate !== null;
       if (this.candidate !== null) {
         const gapEnd = witness ? start : end;
         if (gapEnd - this.candidate.lastSupportSeconds > this.bridgeSeconds + WHISPER_TIME_EPSILON_S) {
@@ -389,10 +397,25 @@ export class VADWhisperDetector {
       } else if (this.candidate !== null) {
         selected = 'silence';
       }
+      // Alternative onset: after the original path, only for a cold onset (no preference resume,
+      // no candidate carried in). Confirms now or not at all, so no weaker pending candidate survives.
+      if (confirmedOnset === null && !hadCandidateBefore && !this.preferenceActive && alternativeOnsetEligible && supported
+        && relativeFloor !== null) {
+        const alternativeStart = this.alternativeOnsetStart(relativeFloor, end);
+        if (alternativeStart !== null) {
+          this.candidate = null;
+          confirmedOnset = alternativeStart;
+          this.whisperActive = true;
+          this.preferenceActive = true;
+          this.lastWitnessSeconds = end;
+          alternativeConfirmed = true;
+          selected = 'strong';
+        }
+      }
     }
     // A vote needs a confirmed onset or a witnessed continuation. A provisional candidate
     // keeps its range through retention and casts no speech vote.
-    const freshVote = witness && (selected === 'strong' || selected === 'continuing');
+    const freshVote = (witness || alternativeConfirmed) && (selected === 'strong' || selected === 'continuing');
     return this.output(selected, supported, confirmedOnset, freshVote);
   }
 
@@ -440,7 +463,7 @@ export class VADWhisperDetector {
   // must exist, an elevated sample must reach the high-band threshold, and the lobes' mean
   // high-band ratios must differ by SPECTRAL_SPREAD_DB. Flat spectra, identical periodic
   // cycles and isolated impulses leave too few or too similar lobes.
-  relativeShapeVaried(floor) {
+  relativeShapeVaried(floor, spectralSpreadDb = VAD_WHISPER_SPECTRAL_SPREAD_DB) {
     let maxDb = -Infinity;
     let minDb = Infinity;
     for (const entry of this.entries) {
@@ -485,7 +508,23 @@ export class VADWhisperDetector {
     closeRun();
     return maxElevatedHbr >= this.highBandRatioThresholdDb - WHISPER_TIME_EPSILON_S
       && lobeCount >= VAD_WHISPER_MIN_LEGS
-      && lobeMaxHbr - lobeMinHbr >= VAD_WHISPER_SPECTRAL_SPREAD_DB - WHISPER_TIME_EPSILON_S;
+      && lobeMaxHbr - lobeMinHbr >= spectralSpreadDb - WHISPER_TIME_EPSILON_S;
+  }
+
+  // Alternative onset start. The newest frame must be supported and its contiguous run must span
+  // the alternative support. The window still needs MIN_LEGS modulation legs with the newest leg
+  // inside the bridge, plus the relative shape at the relaxed spread. Returns the backdated run
+  // start, or null when any part fails.
+  alternativeOnsetStart(floor, end) {
+    const newest = this.entries[this.entries.length - 1];
+    if (!newest || Math.abs(newest.endSeconds - end) > WHISPER_TIME_EPSILON_S) return null;
+    const start = this.contiguousStart();
+    if (start === null || end - start < VAD_WHISPER_ALTERNATIVE_ONSET_SUPPORT_S - WHISPER_TIME_EPSILON_S) return null;
+    const { legs, lastLegSeconds } = whisperModulationLegs(this.entries, this.modulationSpreadDb);
+    if (legs < VAD_WHISPER_MIN_LEGS || lastLegSeconds === null) return null;
+    if (end - lastLegSeconds > this.bridgeSeconds + WHISPER_TIME_EPSILON_S) return null;
+    if (!this.relativeShapeVaried(floor, VAD_WHISPER_ALTERNATIVE_SPECTRAL_SPREAD_DB)) return null;
+    return start;
   }
 
   isWitness(supported, end, required) {
