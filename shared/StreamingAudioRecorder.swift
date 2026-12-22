@@ -66,6 +66,9 @@ private struct VADFlushResult {
     let emission: VADEmission?
     let stopTailSnapshot: StopTailSnapshot
     let stopTailMetrics: StopTailMetrics
+    /// Test continuous coverage: earlier pieces of a no-WAV stop that were split at quiet cuts, in delivery order.
+    /// They precede `emission`, which holds the final piece.
+    var leadingEmissions: [VADEmission] = []
 }
 
 struct EmissionSummary: Sendable {
@@ -128,6 +131,13 @@ struct VADTelemetryFrame: @unchecked Sendable {
     let shadowDspEvidence: String?
     // Adaptive-only, true when the open-utterance rescue voted on this callback. Set before qualification and quiet veto.
     let adaptiveRescueAttempted: Bool?
+    // Test continuous coverage only; nil elsewhere. The effective evidence is the vote after shadow promotion,
+    // qualification and the quiet veto (`evidence` stays the raw vote). The promotion marker is "start" on the
+    // first frame of a promoted stretch and "hold" on later frames in it. The quiet run counts contiguous quiet
+    // samples ending at the newest completed window.
+    let effectiveEvidence: String?
+    let shadowPromotion: String?
+    let quietRunSamples: Int?
 }
 
 // One callback level in the open-utterance rescue history. Scalars only, so the history stays tiny on the keyboard.
@@ -428,6 +438,29 @@ private final class VADContext: @unchecked Sendable {
     private var pauseSpeechCount = 0
     // Frame dBFS at or below this threshold is quiet. Nil while the reference is unreliable.
     private var pauseQuietThresholdDb: Double?
+    // Test only: each completed window's end sample in session coordinates, the newest window's end, the
+    // contiguous quiet samples ending at it, and the end of the newest active window since the last cut (nil when
+    // none). Window dB against the quiet threshold drives all of them; endpoint votes never touch them.
+    private var pauseWindowEndSamples = [Int](repeating: 0, count: pauseRingWindowCount)
+    private var pauseLastWindowEndSample = 0
+    private var pauseQuietRunSamples = 0
+    private var pauseActivityEndSample: Int?
+    // Test only: classified window history for the stop partition, oldest first in ring order from `pauseHistoryHead`.
+    // Each completed window is classified once, at ingestion, against the threshold in effect then. Scalars only.
+    private var pauseHistoryEndSamples = [Int](repeating: 0, count: pauseHistoryCapacity)
+    private var pauseHistoryDb = [Double](repeating: 0, count: pauseHistoryCapacity)
+    private var pauseHistoryClasses = [PauseWindowClass](repeating: .unknown, count: pauseHistoryCapacity)
+    private var pauseHistoryThresholdDb = [Double](repeating: 0, count: pauseHistoryCapacity)
+    private var pauseHistoryHead = 0
+    private var pauseHistoryCount = 0
+    // Test only: consecutive frames whose shadow vote is strong or continuing at least 8 dB above the shadow floor,
+    // recent frame dBs for the trailing 500 ms peak-to-trough check, and whether the last frame was promoted.
+    private var continuousShadowRunSamples = 0
+    private var continuousShadowRecentDb: [(endSample: Int, db: Double)] = []
+    private var continuousShadowPromoting = false
+    // Test only: consecutive frames the model did not hear speech on, before promotion and the quiet override.
+    // Promotion needs 8 s of it. Only model speech and a session reset clear it, never endpoint or cut resets.
+    private var continuousRawSilenceRunSamples = 0
 
     init(
         gateConfig: VADGateConfig,
@@ -824,7 +857,9 @@ private final class VADContext: @unchecked Sendable {
         qualificationState: String?,
         physicalTrailingSilenceSamples: Int,
         sileroDecision: SileroEvidenceDecision?,
-        usesSileroEvidence: Bool
+        usesSileroEvidence: Bool,
+        effectiveEvidence: StreamingEndpointEvidence,
+        shadowPromotion: String?
     ) {
         guard let sink = telemetrySink else { return }
         // The shadow output is set only on Adaptive frames, so it marks which frames carry detector fields.
@@ -868,7 +903,10 @@ private final class VADContext: @unchecked Sendable {
             adaptiveCandidateStartSample: adaptiveFrame ? adaptiveCandidateStartSample : nil,
             shadowDspFloorDb: adaptiveShadowOutput?.floorDb,
             shadowDspEvidence: adaptiveShadowOutput?.evidence.rawValue,
-            adaptiveRescueAttempted: (adaptiveFrame && adaptiveRescueAttempted) ? true : nil
+            adaptiveRescueAttempted: (adaptiveFrame && adaptiveRescueAttempted) ? true : nil,
+            effectiveEvidence: continuousTestPolicy ? effectiveEvidence.rawValue : nil,
+            shadowPromotion: continuousTestPolicy ? shadowPromotion : nil,
+            quietRunSamples: continuousTestPolicy ? pauseQuietRunSamples : nil
         )
         telemetrySequence &+= 1
         sink.frame(record)
@@ -1482,6 +1520,8 @@ private final class VADContext: @unchecked Sendable {
         }
 
         var decision: StreamingEndpointDecision = .none
+        // Test only: shadow promotion marker for this frame ("start" or "hold"), nil when not promoted.
+        var shadowPromotionMarker: String?
         var endpointEvidence = StreamingEndpointEvidence(rawValue: output.evidence.rawValue) ?? .silence
         // Preserve gate-classified duration separately from endpoint remaps.
         let classifiedEvidence = endpointEvidence
@@ -1576,8 +1616,20 @@ private final class VADContext: @unchecked Sendable {
                 ingestPauseWindows(
                     frame: frame,
                     frameLength: frameLength,
+                    frameStartSamples: frameStartSamples,
                     frameSpeech: endpointEvidence == .strong || endpointEvidence == .continuing
                 )
+                // Shadow promotion follows the window ingest, so window speech keeps the model vote.
+                let promotion = promoteShadowEvidence(
+                    evidence: endpointEvidence,
+                    shadow: usesAdaptiveEvidence ? gateOutput : nil,
+                    frameDb: frameDb,
+                    frameLength: frameLength,
+                    frameEnd: sessionElapsedSamples,
+                    onsetEligible: endpoint.state == .idle || endpoint.state == .onsetPending
+                )
+                endpointEvidence = promotion.evidence
+                shadowPromotionMarker = promotion.marker
                 // A reliable quiet frame overrides non-strong evidence to silence. Strong speech always survives.
                 if let quietThresholdDb = pauseQuietThresholdDb, frameDb <= quietThresholdDb, endpointEvidence != .strong {
                     endpointEvidence = .silence
@@ -1651,8 +1703,19 @@ private final class VADContext: @unchecked Sendable {
                 ingestPauseWindows(
                     frame: frame,
                     frameLength: frameLength,
+                    frameStartSamples: frameStartSamples,
                     frameSpeech: endpointEvidence == .strong || endpointEvidence == .continuing
                 )
+                let promotion = promoteShadowEvidence(
+                    evidence: endpointEvidence,
+                    shadow: usesAdaptiveEvidence ? gateOutput : nil,
+                    frameDb: frameDb,
+                    frameLength: frameLength,
+                    frameEnd: sessionElapsedSamples,
+                    onsetEligible: endpoint.state == .idle || endpoint.state == .onsetPending
+                )
+                endpointEvidence = promotion.evidence
+                shadowPromotionMarker = promotion.marker
                 if let quietThresholdDb = pauseQuietThresholdDb, frameDb <= quietThresholdDb, endpointEvidence != .strong {
                     endpointEvidence = .silence
                 }
@@ -1716,6 +1779,12 @@ private final class VADContext: @unchecked Sendable {
                     continuousEmission = continuousFinalizeUtterance(previousEndpointState: endpoint.state.rawValue)
                 }
             }
+            // Quiet pause cut: only after activity and a full quiet run, and only when no cut has happened yet
+            // in this frame. It does not consult the endpoint or the speech minimum.
+            if continuousEmission == nil, pauseActivityEndSample != nil,
+               pauseQuietRunSamples >= continuousQuietCutRunSamples {
+                continuousEmission = continuousQuietPauseEmission()
+            }
         }
 
         recordTelemetryFrame(
@@ -1729,7 +1798,9 @@ private final class VADContext: @unchecked Sendable {
             qualificationState: qualificationState,
             physicalTrailingSilenceSamples: contiguousTrailingSilenceSamples,
             sileroDecision: sileroDecision,
-            usesSileroEvidence: usesSileroEvidence
+            usesSileroEvidence: usesSileroEvidence,
+            effectiveEvidence: endpointEvidence,
+            shadowPromotion: shadowPromotionMarker
         )
         if case .finalizeUtterance = decision {
             resetUtteranceLevelReference()
@@ -2577,7 +2648,7 @@ private final class VADContext: @unchecked Sendable {
         return normalizedSourceSpans(recoverySpans)
     }
 
-    func recordDiskRemainderEmission(_ span: SourceSampleSpan) -> UInt32 {
+    func recordDiskRemainderEmission(_ span: SourceSampleSpan, pauseCut: PauseCutEvidence? = nil) -> UInt32 {
         os_unfair_lock_lock(&unfairLock)
         defer { os_unfair_lock_unlock(&unfairLock) }
 
@@ -2604,7 +2675,8 @@ private final class VADContext: @unchecked Sendable {
             endMs: Double(span.endSample) / 16.0,
             sourceStartSample: span.startSample,
             sourceEndSample: span.endSample,
-            endpointState: "stop"
+            endpointState: "stop",
+            metadata: pauseCut?.telemetryFields
         ))
         return id
     }
@@ -2834,7 +2906,7 @@ private final class VADContext: @unchecked Sendable {
 
     /// Adaptive continuous coverage: folds raw PCM into complete 320-sample RMS windows. Windows are aligned
     /// to session samples, so any callback partition of the same PCM yields the same flags.
-    private func ingestPauseWindows(frame: [Float], frameLength: Int, frameSpeech: Bool) {
+    private func ingestPauseWindows(frame: [Float], frameLength: Int, frameStartSamples: Int, frameSpeech: Bool) {
         let count = min(frameLength, frame.count)
         var index = 0
         while index < count {
@@ -2851,23 +2923,50 @@ private final class VADContext: @unchecked Sendable {
             }
             index += take
             if pauseWindowFill == pauseWindowSamples {
-                completePauseWindow()
+                // The window ends at this sample of the frame; the frame starts at its session sample.
+                completePauseWindow(endSample: frameStartSamples + index)
             }
         }
     }
 
     /// Adaptive continuous coverage: completes one window. Its dBFS enters the ring, and the speech ring too when
     /// the window had speech. The quiet threshold is recomputed here; it alone drives the per-frame quiet override.
-    private func completePauseWindow() {
+    private func completePauseWindow(endSample: Int) {
         let meanSquare = max(pauseWindowSumSquares / Double(pauseWindowSamples), pauseDbClampMeanSquare)
         let windowDb = 10 * log10(meanSquare)
-        pauseWindowDb[pauseWindowsCompleted % pauseRingWindowCount] = windowDb
+        let slot = pauseWindowsCompleted % pauseRingWindowCount
+        pauseWindowDb[slot] = windowDb
+        pauseWindowEndSamples[slot] = endSample
+        pauseLastWindowEndSample = endSample
         if pauseWindowSpeech {
             pauseSpeechDb[pauseSpeechCount % pauseSpeechRingWindowCount] = windowDb
             pauseSpeechCount += 1
         }
         pauseWindowsCompleted += 1
         pauseQuietThresholdDb = computePauseQuietThresholdDb()
+        var windowClass = PauseWindowClass.unknown
+        if continuousTestPolicy, let threshold = pauseQuietThresholdDb {
+            if windowDb <= threshold {
+                windowClass = .quiet
+                pauseQuietRunSamples += pauseWindowSamples
+            } else {
+                windowClass = .active
+                pauseQuietRunSamples = 0
+                pauseActivityEndSample = endSample
+            }
+        } else {
+            // Unknown breaks the quiet run and clears activity: an unclassified window cannot be the activity a cut needs.
+            pauseQuietRunSamples = 0
+            if continuousTestPolicy { pauseActivityEndSample = nil }
+        }
+        if continuousTestPolicy {
+            appendPauseHistory(
+                endSample: endSample,
+                db: windowDb,
+                windowClass: windowClass,
+                thresholdDb: pauseQuietThresholdDb ?? 0
+            )
+        }
         pauseWindowFill = 0
         pauseWindowSumSquares = 0
         pauseWindowSpeech = false
@@ -2882,6 +2981,121 @@ private final class VADContext: @unchecked Sendable {
         pauseWindowSpeech = false
         pauseSpeechCount = 0
         pauseQuietThresholdDb = nil
+        pauseLastWindowEndSample = 0
+        pauseQuietRunSamples = 0
+        pauseActivityEndSample = nil
+        pauseHistoryHead = 0
+        pauseHistoryCount = 0
+        continuousShadowRunSamples = 0
+        continuousShadowRecentDb.removeAll(keepingCapacity: true)
+        continuousShadowPromoting = false
+        continuousRawSilenceRunSamples = 0
+    }
+
+    /// Test continuous coverage: appends one classified window to the stop-partition history. The ring keeps at most
+    /// `pauseHistoryCapacity` windows, and windows older than the 60 s horizon are dropped from the oldest end.
+    private func appendPauseHistory(endSample: Int, db: Double, windowClass: PauseWindowClass, thresholdDb: Double) {
+        if pauseHistoryCount == pauseHistoryCapacity {
+            pauseHistoryHead = (pauseHistoryHead + 1) % pauseHistoryCapacity
+            pauseHistoryCount -= 1
+        }
+        let slot = (pauseHistoryHead + pauseHistoryCount) % pauseHistoryCapacity
+        pauseHistoryEndSamples[slot] = endSample
+        pauseHistoryDb[slot] = db
+        pauseHistoryClasses[slot] = windowClass
+        pauseHistoryThresholdDb[slot] = thresholdDb
+        pauseHistoryCount += 1
+        while pauseHistoryCount > 0, pauseHistoryEndSamples[pauseHistoryHead] <= endSample - stopPartitionHorizonSamples {
+            pauseHistoryHead = (pauseHistoryHead + 1) % pauseHistoryCapacity
+            pauseHistoryCount -= 1
+        }
+    }
+
+    /// Test continuous coverage: drops history windows that end at or before `cut`. Those windows are sent, so the
+    /// stop partition never considers them. The history is ordered by end sample, so only the oldest end is checked.
+    private func dropPauseHistory(upTo cut: Int) {
+        while pauseHistoryCount > 0, pauseHistoryEndSamples[pauseHistoryHead] <= cut {
+            pauseHistoryHead = (pauseHistoryHead + 1) % pauseHistoryCapacity
+            pauseHistoryCount -= 1
+        }
+    }
+
+    /// Test continuous coverage: splits pending stop spans at quiet cuts. A cut needs a quiet run of at least 4.5 s
+    /// inside one span, with an active window directly before and after it, all in saved evidence. The cut is the
+    /// lowest-dB quiet window end in [D - 900 ms, D - 400 ms], where D is the run's end, and ties go to the latest.
+    /// Pending audio of 5 s or less is not split. Returns the pieces in order and one evidence record per cut.
+    func partitionPendingStopSpans(_ spans: [SourceSampleSpan]) -> (spans: [SourceSampleSpan], cuts: [PauseCutEvidence]) {
+        let pendingSamples = spans.reduce(0) { $0 + $1.sampleCount }
+        guard continuousTestPolicy, pendingSamples > stopPartitionMinPendingSamples else { return (spans, []) }
+        var pieces: [SourceSampleSpan] = []
+        var cuts: [PauseCutEvidence] = []
+        for span in spans {
+            var pieceStart = span.startSample
+            // Saved windows wholly inside this span, oldest first.
+            var inside: [PauseHistoryEntry] = []
+            for ringIndex in 0..<pauseHistoryCount {
+                let slot = (pauseHistoryHead + ringIndex) % pauseHistoryCapacity
+                let endSample = pauseHistoryEndSamples[slot]
+                guard endSample - pauseWindowSamples >= span.startSample, endSample <= span.endSample else { continue }
+                inside.append(PauseHistoryEntry(
+                    endSample: endSample,
+                    db: pauseHistoryDb[slot],
+                    windowClass: pauseHistoryClasses[slot],
+                    thresholdDb: pauseHistoryThresholdDb[slot]
+                ))
+            }
+            var index = 0
+            while index < inside.count {
+                guard inside[index].windowClass == .quiet else {
+                    index += 1
+                    continue
+                }
+                var last = index
+                while last + 1 < inside.count,
+                      inside[last + 1].windowClass == .quiet,
+                      inside[last + 1].endSample == inside[last].endSample + pauseWindowSamples {
+                    last += 1
+                }
+                let runStart = inside[index].endSample - pauseWindowSamples
+                let runEnd = inside[last].endSample
+                let activeBefore = index > 0
+                    && inside[index - 1].windowClass == .active
+                    && inside[index - 1].endSample == runStart
+                let activeAfter = last + 1 < inside.count
+                    && inside[last + 1].windowClass == .active
+                    && inside[last + 1].endSample == runEnd + pauseWindowSamples
+                if activeBefore, activeAfter, runEnd - runStart >= continuousQuietCutStopRunSamples {
+                    var best: Int?
+                    for candidate in index...last {
+                        let window = inside[candidate]
+                        guard window.endSample >= runEnd - continuousQuietCutLookbackSamples,
+                              window.endSample <= runEnd - continuousQuietCutLeadSamples,
+                              window.endSample > pieceStart else { continue }
+                        // Oldest to newest, so an equal dB replaces the earlier window and the latest one wins.
+                        if let current = best, window.db > inside[current].db { continue }
+                        best = candidate
+                    }
+                    if let best {
+                        let window = inside[best]
+                        pieces.append(SourceSampleSpan(startSample: pieceStart, endSample: window.endSample))
+                        cuts.append(PauseCutEvidence(
+                            kind: "stop_quiet_pause",
+                            decisionSample: runEnd,
+                            cutSample: window.endSample,
+                            windowDb: window.db,
+                            thresholdDb: window.thresholdDb,
+                            quietRunSamples: runEnd - runStart
+                        ))
+                        pieceStart = window.endSample
+                    }
+                }
+                index = last + 1
+            }
+            if pieceStart < span.endSample {
+                pieces.append(SourceSampleSpan(startSample: pieceStart, endSample: span.endSample))
+            }
+        }
+        return cuts.isEmpty ? (spans, []) : (pieces, cuts)
     }
 
     /// Adaptive continuous coverage: the quiet floor is the 20th percentile of the window ring, and the speech
@@ -2948,7 +3162,8 @@ private final class VADContext: @unchecked Sendable {
         reason: String,
         silenceMs: Double,
         speechMs: Double,
-        endpointState: String
+        endpointState: String,
+        pauseCut: PauseCutEvidence? = nil
     ) -> VADEmission? {
         if continuousSpillLost {
             // Latched: older audio is unsent and only the WAV can deliver it, so nothing newer is handed off
@@ -3017,6 +3232,16 @@ private final class VADContext: @unchecked Sendable {
         } else {
             chunkStartSessionSamples = nil
         }
+        rebasePauseAfterCut(at: suffixStart)
+        var metadata: [String: Any] = [
+            "maximumSamples": Double(maximumDiskRecoveryChunkSamples),
+            "bufferedSamples": Double(bufferedCount),
+            "silenceMs": silenceMs
+        ]
+        if let pauseCut {
+            // suffixStart is the cut: the prefix ends exactly at the cut window's end.
+            metadata.merge(pauseCut.telemetryFields) { _, new in new }
+        }
         telemetrySink?.event(VADTelemetryEvent(
             kind: .emit,
             chunkId: id,
@@ -3029,13 +3254,115 @@ private final class VADContext: @unchecked Sendable {
             sourceStartSample: startSample,
             sourceEndSample: suffixStart,
             endpointState: endpointState,
-            metadata: [
-                "maximumSamples": Double(maximumDiskRecoveryChunkSamples),
-                "bufferedSamples": Double(bufferedCount),
-                "silenceMs": silenceMs
-            ]
+            metadata: metadata
         ))
         return VADEmission(chunkId: id, samples: prefix, trimmedTrailingSilenceSamples: 0)
+    }
+
+    /// Test continuous coverage: after a real cut at `cut`, the quiet run counts only completed quiet samples
+    /// after the cut, and activity is cleared when its newest window ends at or before the cut.
+    private func rebasePauseAfterCut(at cut: Int) {
+        pauseQuietRunSamples = max(0, min(pauseQuietRunSamples, pauseLastWindowEndSample - cut))
+        if let activityEnd = pauseActivityEndSample, activityEnd <= cut {
+            pauseActivityEndSample = nil
+        }
+        dropPauseHistory(upTo: cut)
+    }
+
+    /// Test continuous coverage: the quiet-pause cut. It runs only after activity and 4.5 s of quiet, and it skips
+    /// the speech minimum, fresh-speech gate, and endpoint state. The cut is the lowest-dB completed window end in
+    /// [D - 900 ms, D - 400 ms] where D is the decision edge; ties go to the latest window. A quiet cut clears
+    /// activity, so quiet alone never retriggers.
+    private func continuousQuietPauseEmission() -> VADEmission? {
+        guard let cursor = chunkStartSessionSamples,
+              pauseQuietRunSamples >= continuousQuietCutRunSamples,
+              let thresholdDb = pauseQuietThresholdDb else { return nil }
+        let decisionEdge = sessionElapsedSamples
+        let lowest = decisionEdge - continuousQuietCutLookbackSamples
+        let highest = decisionEdge - continuousQuietCutLeadSamples
+        // Windows end after the run's start, so every candidate is a completed quiet window of the current run.
+        let quietRunStart = pauseLastWindowEndSample - pauseQuietRunSamples
+        let newest = pauseWindowsCompleted - 1
+        var best: (endSample: Int, db: Double)?
+        // Oldest to newest, so an equal dB replaces the earlier window and the latest one wins.
+        for offset in stride(from: min(pauseWindowsCompleted, pauseRingWindowCount) - 1, through: 0, by: -1) {
+            let slot = (newest - offset) % pauseRingWindowCount
+            let endSample = pauseWindowEndSamples[slot]
+            guard endSample >= lowest, endSample <= highest,
+                  endSample > quietRunStart, endSample > cursor else { continue }
+            let db = pauseWindowDb[slot]
+            if let current = best, db > current.db { continue }
+            best = (endSample, db)
+        }
+        guard let best else { return nil }
+        let cut = best.endSample
+        let emission = emitContinuousPrefix(
+            requestedSamples: cut - cursor,
+            reason: "quiet_pause",
+            silenceMs: Double(pauseQuietRunSamples) / 16.0,
+            speechMs: Double(speechSamples) / 16.0,
+            endpointState: endpoint.state.rawValue,
+            pauseCut: PauseCutEvidence(
+                kind: "quiet_pause",
+                decisionSample: decisionEdge,
+                cutSample: cut,
+                windowDb: best.db,
+                thresholdDb: thresholdDb,
+                quietRunSamples: pauseQuietRunSamples
+            )
+        )
+        guard emission != nil else { return nil }
+        speechSamples = 0
+        continuousSpeechSinceCut = 0
+        pauseActivityEndSample = nil
+        return emission
+    }
+
+    /// Test continuous coverage: promotes model silence to the shadow vote once the shadow run is established, the
+    /// trailing 500 ms swings at least 5 dB, and the model has been silent for 8 s in a row ending at this frame.
+    /// Promotion is onset-only: `onsetEligible` is true when the endpoint
+    /// was idle or onsetPending before this frame, so a missed onset can open. Outside onset, adaptive rescue
+    /// owns the decision and nothing is promoted. The shadow run, the raw silence run and the trailing ring update
+    /// on every frame.
+    /// Returns the effective evidence and the telemetry marker for this frame: "start" on the first frame of a
+    /// promoted stretch, "hold" on later frames in it. Raw votes are not changed. A missed or unavailable shadow
+    /// resets the shadow run.
+    private func promoteShadowEvidence(
+        evidence: StreamingEndpointEvidence,
+        shadow: VADGateOutput?,
+        frameDb: Double,
+        frameLength: Int,
+        frameEnd: Int,
+        onsetEligible: Bool
+    ) -> (evidence: StreamingEndpointEvidence, marker: String?) {
+        continuousShadowRecentDb.append((endSample: frameEnd, db: frameDb))
+        let windowStart = frameEnd - continuousShadowSwingWindowSamples
+        continuousShadowRecentDb.removeAll { $0.endSample <= windowStart }
+
+        var shadowStrong = false
+        if let shadow, shadow.evidence == .strong || shadow.evidence == .continuing,
+           let floorDb = shadow.floorDb, floorDb.isFinite, frameDb.isFinite,
+           frameDb >= floorDb + continuousShadowMarginDb {
+            shadowStrong = true
+        }
+        continuousShadowRunSamples = shadowStrong ? continuousShadowRunSamples + frameLength : 0
+        let modelHeardSpeech = evidence == .strong || evidence == .continuing
+        continuousRawSilenceRunSamples = modelHeardSpeech ? 0 : continuousRawSilenceRunSamples + frameLength
+
+        var promoted = false
+        if onsetEligible, shadowStrong, continuousShadowRunSamples >= continuousShadowRunMinSamples, evidence == .silence,
+           continuousRawSilenceRunSamples >= continuousRawSilenceRunMinSamples {
+            let dbs = continuousShadowRecentDb.map { $0.db }
+            if let peak = dbs.max(), let trough = dbs.min(), peak - trough >= continuousShadowSwingDb {
+                promoted = true
+            }
+        }
+        let wasPromoting = continuousShadowPromoting
+        continuousShadowPromoting = promoted
+        guard promoted, let shadow, let shadowEvidence = StreamingEndpointEvidence(rawValue: shadow.evidence.rawValue) else {
+            return (evidence, nil)
+        }
+        return (shadowEvidence, wasPromoting ? "hold" : "start")
     }
 
     private func resetAfterEmission() {
@@ -3142,21 +3469,45 @@ private final class VADContext: @unchecked Sendable {
             // Continuous coverage keeps the whole unsent suffix: no tail-floor drop, no stop-tail trim or
             // suppression. WAV stop recovers it from disk, so only storage is released here. Without a WAV
             // the suffix is emitted as one prefix, even below 250 ms. Storage is released on every path.
-            let suffixEmission = emitAudio && sampleCount > 0
-                ? emitContinuousPrefix(
-                    requestedSamples: sampleCount,
+            var leadingEmissions: [VADEmission] = []
+            var suffixEmission: VADEmission?
+            if emitAudio && sampleCount > 0 {
+                // Test continuous coverage: a no-WAV stop splits its single pending span at each quiet cut, which
+                // is emitted in order with its own evidence. Only a contiguous pending span is split.
+                if let pendingStart = chunkStartSessionSamples, accumulatorSourceSpans.count == 1,
+                   accumulatorSourceSpans[0].startSample == pendingStart,
+                   accumulatorSourceSpans[0].endSample == pendingStart + sampleCount {
+                    let pendingSpan = SourceSampleSpan(startSample: pendingStart, endSample: pendingStart + sampleCount)
+                    for cut in partitionPendingStopSpans([pendingSpan]).cuts {
+                        guard let start = chunkStartSessionSamples else { break }
+                        if let piece = emitContinuousPrefix(
+                            requestedSamples: cut.cutSample - start,
+                            reason: "flush",
+                            silenceMs: stopPhysicalTrailingSilenceMs,
+                            speechMs: trailingSpeechMs,
+                            endpointState: decisionTimeEndpointState,
+                            pauseCut: cut
+                        ) {
+                            leadingEmissions.append(piece)
+                        }
+                    }
+                }
+                // After any cut pieces above, only the remainder is left in the accumulator.
+                suffixEmission = emitContinuousPrefix(
+                    requestedSamples: accumulatorSampleCount,
                     reason: "flush",
                     silenceMs: stopPhysicalTrailingSilenceMs,
                     speechMs: trailingSpeechMs,
                     endpointState: decisionTimeEndpointState
                 )
-                : nil
+            }
             clearAccumulator()
             resetAfterEmission()
             return VADFlushResult(
                 emission: suffixEmission,
                 stopTailSnapshot: stopTailSnapshot,
-                stopTailMetrics: StopTailMetrics(action: .passthrough, trimmedSamples: 0, suppressedSamples: 0)
+                stopTailMetrics: StopTailMetrics(action: .passthrough, trimmedSamples: 0, suppressedSamples: 0),
+                leadingEmissions: leadingEmissions
             )
         }
         // The memory path keeps its hallucination guard; disk recovery is not VAD-gated.
@@ -3355,9 +3706,54 @@ private struct DiskRecoverySummary {
     let completed: Bool
 }
 
+/// Test continuous coverage: one completed 320-sample window, classified once at ingestion against the threshold then
+/// in effect. `unknown` means the reference was unreliable, so the window neither breaks nor establishes activity.
+private enum PauseWindowClass: Equatable {
+    case quiet
+    case active
+    case unknown
+}
+
+/// Test continuous coverage: one saved window in the stop-partition history, in plain scalars.
+private struct PauseHistoryEntry {
+    let endSample: Int
+    let db: Double
+    let windowClass: PauseWindowClass
+    let thresholdDb: Double
+}
+
+/// Test continuous coverage: why a quiet cut was placed. The cut window's dB and the threshold it was classified
+/// against are kept explicitly so telemetry can show the acoustic basis of each intervention.
+private struct PauseCutEvidence {
+    let kind: String
+    let decisionSample: Int
+    let cutSample: Int
+    let windowDb: Double
+    let thresholdDb: Double
+    let quietRunSamples: Int
+
+    /// Explicit telemetry fields for the emit event of the chunk that ends at `cutSample`.
+    var telemetryFields: [String: Any] {
+        [
+            "cutKind": kind,
+            "decisionSample": Double(decisionSample),
+            "cutSample": Double(cutSample),
+            "cutWindowDb": windowDb,
+            "thresholdDb": thresholdDb,
+            "quietRunSamples": Double(quietRunSamples),
+            // Both pause cut kinds skip the speech minimum, so every cut carries this explicit bypass marker.
+            "speechMinBypassed": true
+        ]
+    }
+}
+
 private struct StopQueueResult {
     let memoryEmission: VADEmission?
+    /// Test continuous coverage, no-WAV stop: earlier pieces split at quiet cuts, delivered in order before `memoryEmission`.
+    var memoryLeadingEmissions: [VADEmission] = []
     let recoverySpans: [SourceSampleSpan]
+    /// Test continuous coverage, disk stop: quiet-cut evidence keyed by cut sample, for the chunk ending at that sample.
+    var pauseCuts: [Int: PauseCutEvidence] = [:]
     let writtenSampleCount: Int
     let finalizeTelemetryAfterRecovery: Bool
     /// Adaptive continuous coverage: audio that no recovery path can deliver. Stop reports failure.
@@ -3439,6 +3835,26 @@ private let pauseQuietMarginDb = 6.0
 private let pauseMinSeparationDb = 20.0
 // Silent windows clamp here instead of -Infinity: 10^(-120/10) is the mean-square floor.
 private let pauseDbClampMeanSquare = pow(10.0, -120.0 / 10.0)
+// Test continuous coverage. Shadow promotion: a run of shadow strong or continuing frames at least 8 dB above the
+// shadow floor, 300 ms long, and a 500 ms trailing window that swings at least 5 dB, promotes model silence. The
+// model must also have been silent for 8 s in a row ending at the promotion frame, so ordinary speech pauses
+// and word repeats never promote.
+// Quiet cut: 4.5 s of quiet after activity cuts at the lowest window end in [D - 900 ms, D - 400 ms].
+private let continuousShadowRunMinSamples = 4_800
+private let continuousShadowMarginDb = 8.0
+private let continuousShadowSwingWindowSamples = 8_000
+private let continuousShadowSwingDb = 5.0
+private let continuousRawSilenceRunMinSamples = 128_000
+private let continuousQuietCutRunSamples = 72_000
+/// Test continuous coverage: the stop partition's quiet run minimum (4 s). Live cuts keep the 4.5 s run above.
+private let continuousQuietCutStopRunSamples = 64_000
+private let continuousQuietCutLookbackSamples = 14_400
+private let continuousQuietCutLeadSamples = 6_400
+// Stop partition history: 60 s of 320-sample windows, scalar-only (about 3000 entries across four arrays).
+private let stopPartitionHorizonSamples = 60 * 16_000
+// Stop partition applies only to pending audio longer than 5 s.
+private let stopPartitionMinPendingSamples = 5 * 16_000
+private let pauseHistoryCapacity = stopPartitionHorizonSamples / 320
 
 /// Nearest-rank percentile of the first `count` ring entries, computed from a sorted copy.
 private func pauseRingPercentileDb(_ ring: [Double], count: Int, percentile: Double) -> Double {
@@ -3450,6 +3866,7 @@ private func pauseRingPercentileDb(_ ring: [Double], count: Int, percentile: Dou
 private func emitDiskRecoverySpans(
     from url: URL,
     spans: [SourceSampleSpan],
+    pauseCuts: [Int: PauseCutEvidence],
     vad: VADContext,
     handler: @escaping StreamingAudioRecorder.ChunkHandler,
     beforeNextChunk: (@Sendable () async -> Bool)?
@@ -3518,7 +3935,8 @@ private func emitDiskRecoverySpans(
                 startSample: cursor,
                 endSample: cursor + samplesRead
             )
-            let chunkId = vad.recordDiskRemainderEmission(chunkSpan)
+            // A quiet cut ends its piece, so the piece's last chunk carries that cut's evidence.
+            let chunkId = vad.recordDiskRemainderEmission(chunkSpan, pauseCut: pauseCuts[chunkSpan.endSample])
             handler(chunkId, samples)
             FileLogger.shared.debug(.audio, "Chunk splitter: disk remainder chunk",
                                     payload: ["chunkId": chunkId,
@@ -4196,6 +4614,7 @@ actor StreamingAudioRecorder {
                     trimTrailingSilence: trimStopTail
                 )
                 var recoverySpans: [SourceSampleSpan] = []
+                var pauseCuts: [Int: PauseCutEvidence] = [:]
                 var writtenSampleCount = 0
                 var stopTailMetrics = flushResult.stopTailMetrics
                 if let recoveryWAVURL {
@@ -4208,8 +4627,14 @@ actor StreamingAudioRecorder {
                         )
                         if vad.continuousCoverageEnabled {
                             // Continuous coverage: the unsent suffix is never trimmed or suppressed, so the
-                            // spans pass through. flush already reported passthrough metrics.
-                            recoverySpans = unadjustedSpans
+                            // spans pass through. flush already reported passthrough metrics. Pending audio
+                            // longer than 5 s is split at quiet cuts, each piece keeps its own chunk.
+                            let partition = vad.partitionPendingStopSpans(unadjustedSpans)
+                            recoverySpans = partition.spans
+                            pauseCuts = Dictionary(
+                                partition.cuts.map { ($0.cutSample, $0) },
+                                uniquingKeysWith: { _, new in new }
+                            )
                         } else {
                             let adjustedRecovery = adjustDiskRecoverySpansForStop(
                                 unadjustedSpans,
@@ -4282,7 +4707,9 @@ actor StreamingAudioRecorder {
                 accounting.debugLoggedBuffers = 0
                 continuation.resume(returning: StopQueueResult(
                     memoryEmission: flushResult.emission,
+                    memoryLeadingEmissions: flushResult.leadingEmissions,
                     recoverySpans: recoverySpans,
+                    pauseCuts: pauseCuts,
                     writtenSampleCount: writtenSampleCount,
                     finalizeTelemetryAfterRecovery: finalizeTelemetryAfterRecovery,
                     continuousIncomplete: continuousIncomplete
@@ -4299,6 +4726,7 @@ actor StreamingAudioRecorder {
                     recoverySummary = try await emitDiskRecoverySpans(
                         from: recoveryWAVURL,
                         spans: result.recoverySpans,
+                        pauseCuts: result.pauseCuts,
                         vad: vad,
                         handler: chunkHandler,
                         beforeNextChunk: beforeRecoveryChunk
@@ -4349,9 +4777,14 @@ actor StreamingAudioRecorder {
             }
         }
 
-        // Dispatch final chunk (synchronous call — stoppedFlag is already set)
-        if let emission = result.memoryEmission, let chunkHandler {
-            chunkHandler(emission.chunkId, emission.samples)
+        // Dispatch final chunk (synchronous call — stoppedFlag is already set). Split pieces go first, in order.
+        if let chunkHandler {
+            for emission in result.memoryLeadingEmissions {
+                chunkHandler(emission.chunkId, emission.samples)
+            }
+            if let emission = result.memoryEmission {
+                chunkHandler(emission.chunkId, emission.samples)
+            }
         }
 
         vad.setTelemetrySink(nil)

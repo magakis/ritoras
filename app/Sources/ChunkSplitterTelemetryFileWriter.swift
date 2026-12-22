@@ -251,6 +251,15 @@ final class ChunkSplitterTelemetryFileWriter: @unchecked Sendable, VADTelemetryS
         if let probability = record.sileroSmoothedProbability {
             object["pm"] = probability
         }
+        if let effectiveEvidence = record.effectiveEvidence {
+            object["ee"] = effectiveEvidence
+        }
+        if let shadowPromotion = record.shadowPromotion {
+            object["shp"] = shadowPromotion
+        }
+        if let quietRunSamples = record.quietRunSamples {
+            object["qr"] = quietRunSamples
+        }
         return serialize(object)
     }
 

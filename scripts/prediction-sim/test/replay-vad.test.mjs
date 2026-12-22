@@ -433,3 +433,234 @@ describe('VAD replay', () => {
     assert.ok(Math.abs(dbFromSamples(signal) - dbFromRms(expectedRms)) < 1e-12);
   });
 });
+
+// Test acoustic cuts (plan 2026-12-22), step 2: boundaries the acoustic-cut suite does not reach. Frames are
+// 10 ms (160 samples) at 16 kHz; quiet and speech are constant-amplitude so each window's dBFS is exact.
+const AC_SAMPLE_RATE = 16_000;
+const AC_FRAME_SAMPLES = 160;
+const AC_SPEECH_DB = -20;
+const AC_SILENCE_DB = -80;
+const AC_SPEECH_PROBABILITY = 0.9;
+const AC_SILENCE_PROBABILITY = 0.1;
+const AC_QUIET_CUT_FAR_SAMPLES = 400 * 16;
+const AC_QUIET_CUT_NEAR_SAMPLES = 900 * 16;
+
+function acousticHarness(options = {}) {
+  const events = [];
+  const harness = makeRecorderHarness({
+    frameMs: 10,
+    endpointConfig: { onsetMs: 70, endEvidenceMs: 100, resumeMs: 120, ambiguousRescueMs: 320 },
+    endpointMachineEnabled: true,
+    minChunkSamples: 1_000 * AC_SAMPLE_RATE,
+    minSpeechSamples: 0,
+    maxNoiseSamples: 6 * AC_SAMPLE_RATE,
+    gateConfig: { mode: 'static', staticRms: 0.025 },
+    recorderConfig: {
+      vadSource: 'test',
+      sileroStartThreshold: 0.45,
+      sileroStopThreshold: 0.30,
+      sileroSmoothingSteps: 1,
+      postRollSamples: 400 * 16,
+      vadSilenceFilteringPreRollMs: 500,
+      trimTrailingSilenceOnStopEnabled: false,
+      vadSilenceFilteringEnabled: false,
+    },
+    diskRecovery: false,
+    onEvent: event => events.push(event),
+    ...options,
+  });
+  return { harness, events };
+}
+
+function acousticDrive(harness, db, seconds, sileroProbability) {
+  const samples = Math.round(seconds * AC_SAMPLE_RATE);
+  const block = new Float64Array(samples).fill(10 ** (db / 20));
+  for (let offset = 0; offset < samples; offset += AC_FRAME_SAMPLES) {
+    const size = Math.min(AC_FRAME_SAMPLES, samples - offset);
+    harness.drive(db, size / AC_SAMPLE_RATE, {
+      sileroProbability,
+      rawSamples: block.subarray(offset, offset + size),
+    });
+  }
+}
+
+function emitsOf(events) {
+  return events.filter(event => event.k === 'emit');
+}
+
+describe('Test quiet cut with the endpoint machine off', () => {
+  it('still cuts at the quiet band after 4.5 s of quiet, with no normal pause finalize first', () => {
+    // The endpoint silence is set far past the scenario so only the quiet cut can end activity.
+    const { harness, events } = acousticHarness({ endpointMachineEnabled: false, endpointSilenceMs: 60_000 });
+    acousticDrive(harness, AC_SILENCE_DB, 1.5, AC_SILENCE_PROBABILITY);
+    acousticDrive(harness, AC_SPEECH_DB, 1, AC_SPEECH_PROBABILITY);
+    acousticDrive(harness, AC_SILENCE_DB, 7, AC_SILENCE_PROBABILITY);
+    harness.end({ flush: true });
+    const cuts = emitsOf(events).filter(event => event.cutKind === 'quiet_pause');
+    assert.equal(cuts.length, 1, 'one quiet cut with the endpoint machine off');
+    const [cut] = cuts;
+    const decision = cut.emittedAtSample;
+    assert.ok(decision - cut.sourceEndSample >= AC_QUIET_CUT_FAR_SAMPLES, 'cut is at least 400 ms before the decision');
+    assert.ok(decision - cut.sourceEndSample <= AC_QUIET_CUT_NEAR_SAMPLES, 'cut is at most 900 ms before the decision');
+  });
+});
+
+describe('Test 60 s cap boundary', () => {
+  it('a 65 s speech run is cut as forced_cap at exactly 60 s and the next emit starts where it ended', () => {
+    const { harness, events } = acousticHarness();
+    acousticDrive(harness, AC_SPEECH_DB, 65, AC_SPEECH_PROBABILITY);
+    harness.end({ flush: true });
+    const emissions = emitsOf(events);
+    const index = emissions.findIndex(event => event.r === 'forced_cap');
+    assert.notEqual(index, -1, 'the 60 s cap emits');
+    const cap = emissions[index];
+    assert.equal(cap.sourceEndSample - cap.sourceStartSample, 60 * AC_SAMPLE_RATE, 'the cap sends exactly 60 s');
+    assert.equal(
+      emissions[index + 1]?.sourceStartSample,
+      cap.sourceEndSample,
+      'the remainder starts where the cap ended, with no gap or overlap',
+    );
+  });
+});
+
+describe('Test shadow promotion thresholds', () => {
+  const STRONG_SHADOW = { evidence: 'strong', floorDb: -60 };
+  // Alternating 10 dB swing: passes the 5 dB peak-to-trough check, and each frame clears the 8 dB margin.
+  const swingDb = index => (index % 2 === 0 ? -40 : -30);
+
+  // Promotion also needs 8 s (800 frames) of raw model silence in a row. The lead-in is that silence with no
+  // shadow vote: it never promotes and never starts a shadow run, it only builds the silence run.
+  const LEAD_IN_FRAMES = 800;
+  const leadInSteps = () => Array.from({ length: LEAD_IN_FRAMES }, () => ({ db: -40, shadow: null }));
+
+  // Feeds one 10 ms frame to the recorder's shadow promotion. onset and silence default to the only case that
+  // can promote: endpoint idle or onsetPending, raw silence. The model heard speech exactly when its evidence
+  // was not silence.
+  function feedFrame(harness, { db, shadow, onset = true, silence = true }) {
+    harness.sessionElapsedSamples += AC_FRAME_SAMPLES;
+    return harness.updateShadowPromotion(db, AC_FRAME_SAMPLES, shadow, onset, silence, !silence);
+  }
+
+  // Feeds the lead-in (unless lead is false) and then each step, and returns each step's result in order.
+  function promotionResults(steps, { lead = true } = {}) {
+    const { harness } = acousticHarness();
+    const prefix = lead ? leadInSteps() : [];
+    const results = [...prefix, ...steps].map(step => feedFrame(harness, step));
+    return results.slice(prefix.length);
+  }
+
+  it('promotes on the frame that completes 300 ms of qualifying shadow frames, not one frame earlier', () => {
+    const steps = Array.from({ length: 30 }, (_, index) => ({ db: swingDb(index), shadow: STRONG_SHADOW }));
+    const results = promotionResults(steps);
+    assert.ok(results.slice(0, 29).every(result => result === null), 'no promotion at 290 ms');
+    assert.equal(results[29], 'strong', 'promotes at 300 ms with the shadow vote');
+  });
+
+  it('never promotes a flat shadow run, which has no 5 dB peak-to-trough swing', () => {
+    const steps = Array.from({ length: 40 }, () => ({ db: -40, shadow: STRONG_SHADOW }));
+    assert.ok(promotionResults(steps).every(result => result === null));
+  });
+
+  it('frames under the 8 dB floor margin never accumulate toward the run', () => {
+    // -53 dB sits 7 dB above the -60 dB floor and resets the run each time; -45 dB clears the margin alone.
+    const steps = Array.from({ length: 40 }, (_, index) => ({
+      db: index % 2 === 0 ? -53 : -45,
+      shadow: STRONG_SHADOW,
+    }));
+    assert.ok(promotionResults(steps).every(result => result === null));
+  });
+
+  it('a missed or unavailable shadow frame resets the run, so 25 + 25 qualifying frames never reach 300 ms', () => {
+    const steps = Array.from({ length: 51 }, (_, index) => ({
+      db: swingDb(index),
+      shadow: index === 25 ? null : STRONG_SHADOW,
+    }));
+    assert.ok(promotionResults(steps).every(result => result === null));
+  });
+
+  it('never promotes outside onset: an endpoint already in speech keeps the shadow run from promoting', () => {
+    const steps = Array.from({ length: 40 }, (_, index) => ({
+      db: swingDb(index),
+      shadow: STRONG_SHADOW,
+      onset: false,
+    }));
+    assert.ok(promotionResults(steps).every(result => result === null));
+  });
+
+  it('counts non-onset frames toward the run, so promotion opens on the first onset frame after 300 ms builds', () => {
+    // Onset is eligible only from frame 25. The run is already 300 ms by frame 29, so frame 29 promotes.
+    const steps = Array.from({ length: 30 }, (_, index) => ({
+      db: swingDb(index),
+      shadow: STRONG_SHADOW,
+      onset: index >= 25,
+    }));
+    const results = promotionResults(steps);
+    assert.ok(results.slice(0, 29).every(result => result === null), 'nothing promotes before the run reaches 300 ms');
+    assert.equal(results[29], 'strong', 'the first onset frame with a 300 ms run promotes');
+  });
+
+  it('does not promote when the raw endpoint evidence is not silence', () => {
+    const steps = Array.from({ length: 40 }, (_, index) => ({
+      db: swingDb(index),
+      shadow: STRONG_SHADOW,
+      silence: false,
+    }));
+    assert.ok(promotionResults(steps).every(result => result === null));
+  });
+
+  it('marks the first promoted frame start and the promoted frames after it hold', () => {
+    const { harness } = acousticHarness();
+    leadInSteps().forEach(step => feedFrame(harness, step));
+    const markers = Array.from({ length: 35 }, (_, index) => {
+      feedFrame(harness, { db: swingDb(index), shadow: STRONG_SHADOW });
+      return harness.frameShadowPromotion;
+    });
+    assert.ok(markers.slice(0, 29).every(marker => marker === null), 'no marker before promotion');
+    assert.equal(markers[29], 'start', 'the first promoted frame is start');
+    assert.ok(markers.slice(30).every(marker => marker === 'hold'), 'later promoted frames hold');
+  });
+
+  it('promotes on the frame that completes 8 s of raw model silence, not one frame earlier', () => {
+    // No lead-in: the shadow run is established by frame 29, so the 8 s silence run sets the promotion frame.
+    const steps = Array.from({ length: 800 }, (_, index) => ({ db: swingDb(index), shadow: STRONG_SHADOW }));
+    const results = promotionResults(steps, { lead: false });
+    assert.ok(results.slice(0, 799).every(result => result === null), 'no promotion at 7.99 s of silence');
+    assert.equal(results[799], 'strong', 'promotes at 8 s of silence with the shadow vote');
+  });
+
+  it('7.9 s of raw model silence never promotes, even with a qualifying shadow run', () => {
+    const steps = Array.from({ length: 790 }, (_, index) => ({ db: swingDb(index), shadow: STRONG_SHADOW }));
+    assert.ok(promotionResults(steps, { lead: false }).every(result => result === null));
+  });
+
+  it('model speech resets the silence run: 7.0 s, one speech frame, then 7.99 s of silence never promotes', () => {
+    // Without the reset, the 700 + 799 silent frames would reach 8 s at index 799, so index 799 would promote.
+    const steps = Array.from({ length: 1501 }, (_, index) => ({
+      db: swingDb(index),
+      shadow: STRONG_SHADOW,
+      silence: index !== 700,
+    }));
+    const results = promotionResults(steps, { lead: false });
+    assert.ok(results.slice(0, 1500).every(result => result === null), 'no promotion before 8 s after the speech');
+    assert.equal(results[1500], 'strong', 'promotes once 8 s of silence follows the speech');
+  });
+
+  it('a missed shadow frame does not reset the silence run, which only model speech clears', () => {
+    // 760 frames with no shadow vote, then 40 qualifying frames. The shadow run is established by frame 789, but the
+    // silence run reaches 8 s only at frame 799, with no speech in between, so 799 promotes.
+    const steps = Array.from({ length: 800 }, (_, index) => ({
+      db: swingDb(index),
+      shadow: index < 760 ? null : STRONG_SHADOW,
+    }));
+    const results = promotionResults(steps, { lead: false });
+    assert.ok(results.slice(0, 799).every(result => result === null), 'no promotion before 8 s of silence');
+    assert.equal(results[799], 'strong', 'promotes at 8 s of silence despite the missed shadow frames');
+  });
+});
+
+describe('replay-vad acoustic-cut CLI switch', () => {
+  it('keeps acoustic cuts on by default and turns them off with --no-test-acoustic-cuts', () => {
+    assert.equal(parseArgs(['session.jsonl']).testAcousticCuts, true);
+    assert.equal(parseArgs(['session.jsonl', '--no-test-acoustic-cuts']).testAcousticCuts, false);
+  });
+});

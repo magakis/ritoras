@@ -71,6 +71,25 @@ const PAUSE_DB_CLAMP_MEAN_SQUARE = 10 ** (-120 / 10);
 // utterance; the final 400 ms (6,400 samples) stays buffered for the next chunk or stop.
 const TEST_ENDPOINT_SILENCE_MS = 2400;
 const TEST_RETAINED_SAMPLES = 400 * 16;
+// Test acoustic cuts (plan 2026-12-22). Shadow promotion: consecutive shadow strong or continuing frames at
+// least 8 dB above the shadow floor, lasting 300 ms, with a 5 dB peak-to-trough over the trailing 500 ms.
+const TEST_SHADOW_MARGIN_DB = 8;
+const TEST_SHADOW_RUN_SAMPLES = 300 * 16;
+const TEST_SHADOW_PEAK_TO_TROUGH_DB = 5;
+const TEST_SHADOW_TRAILING_SAMPLES = 500 * 16;
+// Test only: consecutive model-silence samples before promotion. Mirrors continuousRawSilenceRunMinSamples (8 s).
+const TEST_RAW_SILENCE_RUN_SAMPLES = 8000 * 16;
+// Quiet cut: a quiet run of 4.5 s after activity cuts at the lowest quiet window ending in
+// [anchor - 900 ms, anchor - 400 ms]. Stop partitions a pending span longer than 5 s at each quiet run of
+// 4 s or more that is bracketed by activity.
+const TEST_QUIET_CUT_RUN_SAMPLES = 4_500 * 16;
+const TEST_QUIET_CUT_NEAR_SAMPLES = 900 * 16;
+const TEST_QUIET_CUT_FAR_SAMPLES = 400 * 16;
+const TEST_STOP_PARTITION_PENDING_SAMPLES = 5_000 * 16;
+const TEST_STOP_QUIET_RUN_SAMPLES = 4_000 * 16;
+const PAUSE_WINDOW_STATE_QUIET = 'quiet';
+const PAUSE_WINDOW_STATE_ACTIVE = 'active';
+const PAUSE_WINDOW_STATE_UNKNOWN = 'unknown';
 
 // Nearest-rank percentile over the first `count` ring entries. Ring order does not matter because the
 // values are sorted from a copy, so the result is the same as Swift's sort-based computation.
@@ -429,6 +448,9 @@ export function makeRecorderHarness({
   adaptiveRescueEnabled = true,
   // Replay-only counterfactual switch (default on). Off withholds alternative onset eligibility; it is not a product setting.
   alternativeOnsetEnabled = true,
+  // Replay-only baseline switch (default on). Off restores the pre-acoustic Test policy: no shadow
+  // promotion, no quiet cuts, no stop partition. It is not a product setting.
+  testAcousticCutsEnabled = true,
   recorderConfig = {},
   gateConfig = {},
   diskRecovery = false,
@@ -680,6 +702,23 @@ export function makeRecorderHarness({
     continuousSilenceRunSamples: 0,
     // Set per frame when reliable quiet overrode the frame's evidence to silence.
     continuousQuietFrame: false,
+    // Test acoustic state. The window log holds completed windows since the cursor, as
+    // { end, db, state }, so the quiet search and the stop partition read only pending evidence.
+    // Test policy only: Adaptive and the other sources never run the acoustic cuts.
+    testAcousticCutsEnabled: testAcousticCutsEnabled && requestedVADSource === 'test',
+    continuousWindowLog: [],
+    // Contiguous quiet samples ending at the newest completed window. Unknown windows reset it.
+    pauseQuietRunSamples: 0,
+    // Set by a completed active window (known threshold, above quiet). Cleared by a quiet cut.
+    pauseActivityEstablished: false,
+    continuousShadowPromoting: false,
+    frameShadowPromotion: null,
+    // Consecutive shadow strong or continuing frames at least 8 dB above the shadow floor.
+    continuousShadowRunSamples: 0,
+    // Frame dBs for the trailing 500 ms peak-to-trough check: { endSample, db }.
+    continuousShadowRecentDb: [],
+    // Test only: consecutive model-silence samples, before promotion. Mirrors continuousRawSilenceRunSamples in Swift.
+    continuousRawSilenceRunSamples: 0,
 
     emitEvent(event) {
       if (typeof onEvent === 'function') onEvent(event);
@@ -775,7 +814,14 @@ export function makeRecorderHarness({
 
     // Emits [startSample, endSample) as contiguous chunks capped at MAX_DISK_RECOVERY_CHUNK_SAMPLES
     // and advances the continuous cursor. Empty or backwards ranges emit nothing.
-    continuousEmitRange(startSample, endSample, reason, { stop = false, speechMs = 0, silenceMs = null } = {}) {
+    // Test only: pauseCut carries the cut evidence for quiet_pause and stop_quiet_pause cuts, flattened to the
+    // same keys as Swift PauseCutEvidence.telemetryFields. Every pause cut sets speechMinBypassed.
+    continuousEmitRange(startSample, endSample, reason, {
+      stop = false,
+      speechMs = 0,
+      silenceMs = null,
+      pauseCut = null,
+    } = {}) {
       // A forced cap split ends the rescue history without ending the endpoint state (Swift enforceContinuousCap).
       if (reason === 'forced_cap') this.clearAdaptiveRescueHistory();
       if (endSample <= startSample) return;
@@ -800,10 +846,27 @@ export function makeRecorderHarness({
           ...(silenceMs === null ? {} : { silenceMs }),
           ...(this.continuousTestPolicy ? { emittedAtSample: this.sessionElapsedSamples } : {}),
           ...(stop ? { es: 'stop' } : {}),
+          ...(pauseCut === null ? {} : {
+            cutKind: pauseCut.kind,
+            decisionSample: pauseCut.decisionSample,
+            cutSample: pauseCut.cutSample,
+            cutWindowDb: pauseCut.windowDb,
+            thresholdDb: pauseCut.thresholdDb,
+            quietRunSamples: pauseCut.quietRunSamples,
+            speechMinBypassed: true,
+          }),
         }, [{ startSample: cursor, endSample: cursor + samples }]);
         cursor += samples;
       }
       this.continuousNextUnsent = endSample;
+      // Test only: any emitted cut ends the activity, so quiet alone never retriggers a quiet cut. Windows at
+      // or before the cursor can no longer be candidates, so the log drops them.
+      if (this.testAcousticCutsEnabled) {
+        this.pauseActivityEstablished = false;
+        let drop = 0;
+        while (drop < this.continuousWindowLog.length && this.continuousWindowLog[drop].end <= endSample) drop += 1;
+        if (drop > 0) this.continuousWindowLog.splice(0, drop);
+      }
     },
 
     // Adaptive only (ed297c2): start of the trailing silence run, clamped to the pending interval.
@@ -986,9 +1049,185 @@ export function makeRecorderHarness({
       }
       this.pauseWindowsCompleted += 1;
       this.pauseQuietThresholdDb = this.computePauseQuietThresholdDb();
+      if (this.testAcousticCutsEnabled) this.recordPauseWindowState(windowDb);
       this.pauseWindowFill = 0;
       this.pauseWindowSumSquares = 0;
       this.pauseWindowSpeech = false;
+    },
+
+    // Test only: classifies a completed window against the quiet threshold, independent of endpoint votes.
+    // Unknown breaks the quiet run and clears activity, so an unclassified window cannot be the activity a cut
+    // needs. Windows count from session start, so this window ends at pauseWindowsCompleted * 320 and the log is
+    // in sample order. Each entry keeps the threshold it was classified against (0 while unknown).
+    recordPauseWindowState(windowDb) {
+      const threshold = this.pauseQuietThresholdDb;
+      const end = this.pauseWindowsCompleted * PAUSE_WINDOW_SAMPLES;
+      let state = PAUSE_WINDOW_STATE_UNKNOWN;
+      if (threshold !== null) {
+        state = windowDb <= threshold ? PAUSE_WINDOW_STATE_QUIET : PAUSE_WINDOW_STATE_ACTIVE;
+      }
+      this.continuousWindowLog.push({ end, db: windowDb, state, threshold: threshold ?? 0 });
+      if (state === PAUSE_WINDOW_STATE_QUIET) {
+        this.pauseQuietRunSamples += PAUSE_WINDOW_SAMPLES;
+      } else {
+        this.pauseQuietRunSamples = 0;
+      }
+      if (state === PAUSE_WINDOW_STATE_ACTIVE) this.pauseActivityEstablished = true;
+      if (state === PAUSE_WINDOW_STATE_UNKNOWN) this.pauseActivityEstablished = false;
+    },
+
+    // Test only: stop partitions a pending span longer than 5 s at each quiet run of 4 s or more that is
+    // bracketed by activity inside the span. Each cut uses the quiet search anchored at the resumed activity
+    // start. Only completed windows up to writableEnd count, so the search never splits a leading or trailing
+    // edge and never invents samples. The remaining tail is emitted by the caller and may be short.
+    continuousStopPartition(writableEnd) {
+      if (!this.testAcousticCutsEnabled) return;
+      while (writableEnd - this.continuousNextUnsent > TEST_STOP_PARTITION_PENDING_SAMPLES) {
+        const found = this.findStopPartitionCut(writableEnd);
+        if (found === null) return;
+        const { cutWindow, decisionSample, quietRunSamples } = found;
+        // Stop pieces share the stop flush reason: disk_remainder when disk recovery is on, else flush.
+        this.continuousEmitRange(this.continuousNextUnsent, cutWindow.end,
+          this.diskRecoveryEnabled ? 'disk_remainder' : 'flush', {
+            stop: true,
+            pauseCut: {
+              kind: 'stop_quiet_pause',
+              decisionSample,
+              cutSample: cutWindow.end,
+              windowDb: cutWindow.db,
+              thresholdDb: cutWindow.threshold,
+              quietRunSamples,
+            },
+          });
+      }
+    },
+
+    // Test only: the first stop cut, as { cutWindow, decisionSample, quietRunSamples }, or null. A run
+    // qualifies only when activity sits immediately before it and the quiet run before the resumed activity
+    // lasts 4 s or more (stop minimum). Unknown breaks the run and clears activity, so activity must be
+    // adjacent to the quiet run.
+    findStopPartitionCut(writableEnd) {
+      const start = this.continuousNextUnsent;
+      let sawActivity = false;
+      let quietRun = 0;
+      for (const entry of this.continuousWindowLog) {
+        if (entry.end <= start || entry.end > writableEnd) continue;
+        if (entry.state === PAUSE_WINDOW_STATE_QUIET) {
+          quietRun += PAUSE_WINDOW_SAMPLES;
+        } else if (entry.state === PAUSE_WINDOW_STATE_ACTIVE) {
+          if (sawActivity && quietRun >= TEST_STOP_QUIET_RUN_SAMPLES) {
+            const decisionSample = entry.end - PAUSE_WINDOW_SAMPLES;
+            const cutWindow = this.pickQuietCutWindow(decisionSample);
+            if (cutWindow !== null) return { cutWindow, decisionSample, quietRunSamples: quietRun };
+          }
+          sawActivity = true;
+          quietRun = 0;
+        } else {
+          sawActivity = false;
+          quietRun = 0;
+        }
+      }
+      return null;
+    },
+
+    // Test only: the quiet window to cut at, for an anchor sample (decision D or resumed activity start).
+    // Candidates are completed quiet windows ending in [anchor - 900 ms, anchor - 400 ms], beyond the
+    // cursor. The lowest dB wins and the latest window wins ties. Returns the window log entry, or null.
+    pickQuietCutWindow(anchorSample) {
+      const next = this.continuousNextUnsent;
+      const low = anchorSample - TEST_QUIET_CUT_NEAR_SAMPLES;
+      const high = anchorSample - TEST_QUIET_CUT_FAR_SAMPLES;
+      let best = null;
+      for (const entry of this.continuousWindowLog) {
+        if (entry.end < low || entry.end > high || entry.end <= next) continue;
+        if (entry.state !== PAUSE_WINDOW_STATE_QUIET) continue;
+        if (best === null || entry.db < best.db || (entry.db === best.db && entry.end > best.end)) {
+          best = entry;
+        }
+      }
+      return best;
+    },
+
+    // Test only: a quiet run of 4.5 s after activity cuts at the quiet window nearest D - 400 ms. The cut
+    // needs no minimums, applies with the endpoint idle or off, and never fires on quiet alone: a cut clears
+    // activity, and the retained suffix (still quiet) rebases the run.
+    continuousQuietCut() {
+      if (!this.testAcousticCutsEnabled || !this.pauseActivityEstablished) return false;
+      if (this.pauseQuietRunSamples < TEST_QUIET_CUT_RUN_SAMPLES) return false;
+      const decision = this.sessionElapsedSamples;
+      const cutWindow = this.pickQuietCutWindow(decision);
+      if (cutWindow === null) return false;
+      const cut = cutWindow.end;
+      // Pre-rebase run length, as Swift reports it in the cut evidence and the silence run.
+      const quietRunSamples = this.pauseQuietRunSamples;
+      this.continuousEmitRange(this.continuousNextUnsent, cut, 'quiet_pause', {
+        speechMs: this.speechSamples / 16,
+        silenceMs: quietRunSamples / 16,
+        pauseCut: {
+          kind: 'quiet_pause',
+          decisionSample: decision,
+          cutSample: cut,
+          windowDb: cutWindow.db,
+          thresholdDb: this.pauseQuietThresholdDb,
+          quietRunSamples,
+        },
+      });
+      this.speechSamples = 0;
+      this.continuousSpeechSinceCut = 0;
+      this.pauseActivityEstablished = false;
+      // Rebase: the retained suffix counts only completed quiet samples after the cut (Swift rebasePauseAfterCut).
+      const lastWindowEnd = this.pauseWindowsCompleted * PAUSE_WINDOW_SAMPLES;
+      this.pauseQuietRunSamples = Math.max(0, Math.min(quietRunSamples, lastWindowEnd - cut));
+      return true;
+    },
+
+    // Test only: shadow promotion. Counts consecutive frames whose shadow vote is strong or continuing and at
+    // least 8 dB above the shadow floor. Establishes when the run reaches 300 ms with a 5 dB peak-to-trough
+    // over the trailing 500 ms. Promotion is onset-only: onsetEligible is true when the endpoint was idle or
+    // onsetPending before this frame, so only a missed onset can open. Outside onset, adaptive rescue owns the
+    // decision and nothing is promoted. The run and the trailing ring update on every frame. Returns the shadow
+    // vote when promoted, else null. Model silence takes that vote; raw votes are never rewritten. Sets
+    // continuousShadowPromoting and frameShadowPromotion ("start" on the first promoted frame, "hold" after,
+    // null otherwise).
+    updateShadowPromotion(frameDb, frameSamples, shadowOutput, onsetEligible, evidenceSilence, modelHeardSpeech) {
+      const end = this.sessionElapsedSamples;
+      this.continuousShadowRecentDb.push({ endSample: end, db: frameDb });
+      const trailingStart = end - TEST_SHADOW_TRAILING_SAMPLES;
+      while (this.continuousShadowRecentDb.length > 0
+        && this.continuousShadowRecentDb[0].endSample <= trailingStart) {
+        this.continuousShadowRecentDb.shift();
+      }
+      const shadowVote = shadowOutput?.evidence ?? null;
+      const floorDb = shadowOutput?.floorDb ?? null;
+      const qualifies = (shadowVote === 'strong' || shadowVote === 'continuing')
+        && floorDb !== null
+        && frameDb - floorDb >= TEST_SHADOW_MARGIN_DB;
+      this.continuousShadowRunSamples = qualifies ? this.continuousShadowRunSamples + frameSamples : 0;
+      // Model speech resets the raw silence run. Endpoint and cut resets never touch it.
+      this.continuousRawSilenceRunSamples = modelHeardSpeech
+        ? 0
+        : this.continuousRawSilenceRunSamples + frameSamples;
+      let established = this.continuousShadowRunSamples >= TEST_SHADOW_RUN_SAMPLES;
+      if (established) {
+        let peak = -Infinity;
+        let trough = Infinity;
+        for (const entry of this.continuousShadowRecentDb) {
+          peak = Math.max(peak, entry.db);
+          trough = Math.min(trough, entry.db);
+        }
+        established = peak - trough >= TEST_SHADOW_PEAK_TO_TROUGH_DB;
+      }
+      // Swift requires the endpoint evidence to be silence this frame: only model silence is replaced.
+      const rawSilenceSustained = this.continuousRawSilenceRunSamples >= TEST_RAW_SILENCE_RUN_SAMPLES;
+      const promoted = onsetEligible && evidenceSilence && established && shadowVote !== null && rawSilenceSustained;
+      if (promoted) {
+        this.frameShadowPromotion = this.continuousShadowPromoting ? 'hold' : 'start';
+        this.continuousShadowPromoting = true;
+        return shadowVote;
+      }
+      this.frameShadowPromotion = null;
+      this.continuousShadowPromoting = false;
+      return null;
     },
 
     // Floor is the 20th percentile of the window ring; speech level is the median of confirmed-speech
@@ -1087,6 +1326,7 @@ export function makeRecorderHarness({
       // A cap emission on this frame defers the finalize: the decision is dropped, as in Swift's
       // continuousEmission == nil guards. The silence clock still counts the frame.
       const capEmitted = this.continuousApplyCap();
+      const cursorBeforeFinalize = this.continuousNextUnsent;
       if (this.endpointMachineEnabled) {
         if (decision.type === 'startUtterance') {
           this.continuousOpenUtterance();
@@ -1103,6 +1343,10 @@ export function makeRecorderHarness({
           this.continuousFinalizeUtterance('pause', this.endpoint.state);
         }
       }
+      // Priority: 60 s cap, then the normal finalize, then the quiet cut. Only an emission moves the cursor,
+      // so a merged finalize leaves the quiet cut available on this same frame.
+      const finalizeEmitted = this.continuousNextUnsent !== cursorBeforeFinalize;
+      if (!capEmitted && !finalizeEmitted) this.continuousQuietCut();
     },
 
     // Stop drains the cursor to the writable end. WAV stops only count what is on disk.
@@ -1131,9 +1375,11 @@ export function makeRecorderHarness({
         es: decisionTimeEndpointState,
       });
       this.lastStopTailDecision = { action: 'passthrough', trimmedSamples: 0, suppressedSamples: 0 };
+      // Test only: long pending spans are partitioned at quiet runs before the tail is emitted.
+      if (this.continuousTestPolicy) this.continuousStopPartition(writableEnd);
       // WAV stops report what they recover from disk; without disk the stop is a plain flush.
       this.continuousEmitRange(
-        startSample,
+        this.continuousNextUnsent,
         writableEnd,
         this.diskRecoveryEnabled ? 'disk_remainder' : 'flush',
         { stop: true },
@@ -1435,6 +1681,11 @@ export function makeRecorderHarness({
         copyOptional(record, 'sdy', output.shortSpreadDb);
         copyOptional(record, 'hbr', output.highBandRatioDb);
         if (output.isLoudRegime) record.lr = true;
+      }
+      // Test only: the promotion marker belongs to this frame only (Swift shadowPromotion telemetry).
+      if (this.frameShadowPromotion !== null) {
+        record.shadowPromotion = this.frameShadowPromotion;
+        this.frameShadowPromotion = null;
       }
       this.frameSequence += 1;
       if (typeof onFrame === 'function') onFrame(record);
@@ -2406,11 +2657,28 @@ export function makeRecorderHarness({
         qualificationState = qualification.state;
       }
       if (this.continuousTestPolicy) {
-        // Test only: the quiet reference ingests this frame's PCM before the decision, so the frame is
-        // part of the reference it is judged against. Window speech uses evidence before the override.
-        const pcm = rawSamples ?? new Float64Array(frameSamples).fill(10 ** (frameDb / 20));
+        // Test only: window speech uses evidence before promotion and the quiet override, as Swift captures it.
         const preOverrideSpeech = endpointEvidence === 'strong' || endpointEvidence === 'continuing';
+        // Test only: the quiet reference ingests this frame's PCM before the decision, so the frame is
+        // part of the reference it is judged against.
+        const pcm = rawSamples ?? new Float64Array(frameSamples).fill(10 ** (frameDb / 20));
         this.ingestPauseWindows(pcm, frameSamples, preOverrideSpeech);
+        // Test only: shadow promotion runs before the quiet override and endpoint consumption. It replaces
+        // model silence with the shadow vote only while the model is live, and only at onset (endpoint idle or
+        // onsetPending before this frame). Raw votes are never rewritten.
+        this.frameShadowPromotion = null;
+        if (this.testAcousticCutsEnabled && this.isModelBacked()) {
+          const onsetEligible = previousState === 'idle' || previousState === 'onsetPending';
+          const promotedVote = this.updateShadowPromotion(
+            frameDb,
+            frameSamples,
+            shadowOutput,
+            onsetEligible,
+            endpointEvidence === 'silence',
+            preOverrideSpeech,
+          );
+          if (promotedVote !== null) endpointEvidence = promotedVote;
+        }
         // Reliable quiet overrides non-strong evidence to silence. Strong speech always survives.
         this.continuousQuietFrame = this.pauseQuietThresholdDb !== null
           && frameDb <= this.pauseQuietThresholdDb

@@ -164,6 +164,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     labelsFile: null,
     adaptiveRescue: true,
     alternativeOnset: true,
+    testAcousticCuts: true,
     help: false,
   };
   const positional = [];
@@ -194,6 +195,12 @@ export function parseArgs(argv = process.argv.slice(2)) {
     // Replay-only counterfactual: withholds alternative onset eligibility (Step 3) to isolate its effect.
     if (argument === '--no-alternative-onset') {
       options.alternativeOnset = false;
+      continue;
+    }
+    // Replay-only baseline: restores the pre-acoustic Test policy (no shadow promotion, quiet cuts or stop
+    // partition) for tuning comparisons. The new policy is on by default.
+    if (argument === '--no-test-acoustic-cuts') {
+      options.testAcousticCuts = false;
       continue;
     }
     if (argument === '--stop-on-first-fail') {
@@ -1263,6 +1270,7 @@ export function replaySession(session, configInput = session.config, {
   onFrameDiagnostic = null,
   adaptiveRescue = true,
   alternativeOnset = true,
+  testAcousticCuts = true,
 } = {}) {
   const normalized = normalizeConfig(
     session.configIsTelemetry && configInput === session.config
@@ -1318,6 +1326,7 @@ export function replaySession(session, configInput = session.config, {
     ...harnessOptions(normalized, session),
     adaptiveRescueEnabled: adaptiveRescue,
     alternativeOnsetEnabled: alternativeOnset,
+    testAcousticCutsEnabled: testAcousticCuts,
     onFrame: record => generatedFrames.push(makeTimelineFrame(record, eventTime)),
     onEvent: event => generatedEvents.push({ ...event, time: event.time ?? eventTime }),
   });
@@ -1624,7 +1633,7 @@ function replayFixtures(options, baseConfig) {
           warmup: fixture.metadata.warmup ?? null,
           labels: options.labels,
           compare: false,
-          adaptiveRescue: options.adaptiveRescue, alternativeOnset: options.alternativeOnset,
+          adaptiveRescue: options.adaptiveRescue, alternativeOnset: options.alternativeOnset, testAcousticCuts: options.testAcousticCuts,
         });
         const run = {
           caseId: fixture.caseId,
@@ -1680,6 +1689,7 @@ function usage() {
     '  --json out.json           Write the full replay timeline',
     '  --only-fixtures           Replay scripts/prediction-sim/fixtures/vad-cases/',
     '  --sample N --seed S       Select N fixture cases reproducibly (seed defaults to 1)',
+    '  --no-test-acoustic-cuts   Replay-only baseline: Test without shadow promotion, quiet cuts or stop partition',
     '  --stop-on-first-fail      Stop after a parity mismatch or invalid fixture',
   ].join('\n');
 }
@@ -1716,7 +1726,7 @@ export function main(argv = process.argv.slice(2)) {
     const replay = replaySession(session, config, {
       fromWav: wav,
       labels: options.labels,
-      adaptiveRescue: options.adaptiveRescue, alternativeOnset: options.alternativeOnset,
+      adaptiveRescue: options.adaptiveRescue, alternativeOnset: options.alternativeOnset, testAcousticCuts: options.testAcousticCuts,
       compare: options.set.length === 0 && options.sweep.length === 0,
     });
     results.push({
