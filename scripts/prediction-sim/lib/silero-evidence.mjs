@@ -28,6 +28,30 @@ export function normalizeSileroEvidenceConfig({
   };
 }
 
+// Shared by live smoothing (SileroEvidenceProcessor.consume) and recorded-decision replay, so both
+// apply the same start/stop comparisons to a smoothed probability. Takes already-normalized
+// thresholds (startThreshold/stopThreshold), so callers normalize once.
+export function classifySmoothedProbability(smoothedProbability, { startThreshold, stopThreshold }) {
+  return smoothedProbability >= startThreshold
+    ? 'strong'
+    : smoothedProbability >= stopThreshold
+      ? 'continuing'
+      : 'silence';
+}
+
+// Replay-only: a recorded callback's smoothed probability `pm` is already the model's smoothed
+// output, so it is classified directly and never re-smoothed. `pr` is kept as the raw sample.
+// Returns null for any non-finite or out-of-range pair so callers can refuse the replay.
+export function recordedSileroDecision({ pr, pm }, configuration) {
+  if (!Number.isFinite(pm) || pm < 0 || pm > 1) return null;
+  if (!Number.isFinite(pr) || pr < 0 || pr > 1) return null;
+  return {
+    rawProbability: pr,
+    smoothedProbability: pm,
+    evidence: classifySmoothedProbability(pm, normalizeSileroEvidenceConfig(configuration)),
+  };
+}
+
 export class SileroEvidenceProcessor {
   constructor(configuration = {}) {
     this.configuration = normalizeSileroEvidenceConfig(configuration);
@@ -49,11 +73,7 @@ export class SileroEvidenceProcessor {
 
     const smoothedProbability = this.recentProbabilities.reduce((sum, value) => sum + value, 0)
       / this.recentProbabilities.length;
-    const evidence = smoothedProbability >= this.configuration.startThreshold
-      ? 'strong'
-      : smoothedProbability >= this.configuration.stopThreshold
-        ? 'continuing'
-        : 'silence';
+    const evidence = classifySmoothedProbability(smoothedProbability, this.configuration);
     this.latestDecision = { rawProbability, smoothedProbability, evidence };
     return this.latestDecision;
   }

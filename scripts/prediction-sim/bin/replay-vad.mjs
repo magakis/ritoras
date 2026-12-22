@@ -20,6 +20,11 @@ import {
 import { VADHighPassFilter } from '../lib/vad-hpf.mjs';
 import { makeRecorderHarness } from '../lib/recorder-sim.mjs';
 import { loadVadFixtures } from '../lib/vad-fixtures.mjs';
+import { recordedSileroDecision } from '../lib/silero-evidence.mjs';
+
+// Mirrors recorder-sim's ADAPTIVE_SUBFRAME_SAMPLES and Swift measureAdaptiveSubframes: full
+// 320-sample slices, then one remainder slice. Slices are never stretched to fill the callback.
+const REPLAY_ADAPTIVE_SUBFRAME_SAMPLES = 320;
 
 export const SHIPPING_SESSION_CONFIG = Object.freeze({
   mode: 'adaptive',
@@ -157,6 +162,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     stopOnFirstFail: false,
     jsonPath: null,
     labelsFile: null,
+    adaptiveRescue: true,
+    alternativeOnset: true,
     help: false,
   };
   const positional = [];
@@ -177,6 +184,16 @@ export function parseArgs(argv = process.argv.slice(2)) {
     }
     if (argument === '--only-fixtures') {
       options.onlyFixtures = true;
+      continue;
+    }
+    // Replay-only counterfactual: disables the open-utterance rescue for baseline comparison.
+    if (argument === '--no-adaptive-rescue') {
+      options.adaptiveRescue = false;
+      continue;
+    }
+    // Replay-only counterfactual: withholds alternative onset eligibility (Step 3) to isolate its effect.
+    if (argument === '--no-alternative-onset') {
+      options.alternativeOnset = false;
       continue;
     }
     if (argument === '--stop-on-first-fail') {
@@ -641,8 +658,54 @@ function sourceEndValue(record) {
   return record.sourceEndSample ?? record.srcEndSample ?? record.src1;
 }
 
+// Full 320-sample slices, then one remainder slice when the callback is not a multiple of 320.
+function replayAdaptiveSubframeCounts(sampleCount) {
+  const counts = [];
+  let remaining = sampleCount;
+  while (remaining >= REPLAY_ADAPTIVE_SUBFRAME_SAMPLES) {
+    counts.push(REPLAY_ADAPTIVE_SUBFRAME_SAMPLES);
+    remaining -= REPLAY_ADAPTIVE_SUBFRAME_SAMPLES;
+  }
+  if (remaining > 0) counts.push(remaining);
+  return counts;
+}
+
+// One record per slice, in order, with the same shape recorder-sim's whisper path reads.
+// The witness filter runs continuously across slices, as it does on device.
+function adaptiveSubframesFor(samples, witness) {
+  const slices = [];
+  let offset = 0;
+  for (const sampleCount of replayAdaptiveSubframeCounts(samples.length)) {
+    const slice = samples.slice(offset, offset + sampleCount);
+    offset += sampleCount;
+    const totalRms = dcCorrectedRMS(slice);
+    slices.push({
+      sampleCount,
+      frameDb: dbFromRms(totalRms),
+      highBandRatioDb: witness.process(slice, totalRms),
+    });
+  }
+  return slices;
+}
+
+// Callback-level witness ratio: slice high-band power over slice total power, weighted by each
+// slice's energy and length. Informational for model-backed callbacks; the slices drive the decision.
+function powerWeightedHighBandRatioDb(slices) {
+  let highPower = 0;
+  let totalPower = 0;
+  for (const slice of slices) {
+    const slicePower = (10 ** (slice.frameDb / 20)) ** 2 * slice.sampleCount;
+    const ratio = 10 ** (slice.highBandRatioDb / 20);
+    highPower += ratio * ratio * slicePower;
+    totalPower += slicePower;
+  }
+  if (totalPower <= 0) return -100;
+  return dbFromRms(Math.sqrt(highPower / totalPower));
+}
+
 export function framesFromWav(wav, telemetryFrames = [], config = DEFAULT_SESSION_CONFIG) {
   const hasTelemetryFrames = telemetryFrames.length > 0;
+  const modelBacked = config.vadSource === 'adaptive' || config.vadSource === 'test';
   if (hasTelemetryFrames && wav.sampleRate !== 16_000) {
     throw new Error('session telemetry source coordinates require a 16 kHz WAV');
   }
@@ -693,7 +756,15 @@ export function framesFromWav(wav, telemetryFrames = [], config = DEFAULT_SESSIO
     const frame = source ? { ...source } : { t: 'f', q: frameIndex };
     frame.dt = raw.length / wav.sampleRate;
     frame.db = dbFromSamples(analysis);
-    frame.hbr = witness.process(analysis, dcCorrectedRMS(analysis));
+    if (modelBacked) {
+      // Whisper evidence is read per ~20 ms slice; the callback ratio is power-weighted from them.
+      frame.adaptiveSubframes = adaptiveSubframesFor(analysis, witness);
+      frame.hbr = powerWeightedHighBandRatioDb(frame.adaptiveSubframes);
+      // Test P20 ingests unfiltered PCM for its quiet reference, as the live path does.
+      frame.rawSamples = raw;
+    } else {
+      frame.hbr = witness.process(analysis, dcCorrectedRMS(analysis));
+    }
     frame.sourceStartSample = sourceStartSample;
     frame.sourceEndSample = sourceEndSample;
     frames.push(frame);
@@ -1134,6 +1205,55 @@ function primeReplayWarmup(harness, sourceFrames, warmup) {
   return prefixFrameCount;
 }
 
+// Returns a refusal reason, or null when the Adaptive/Test session can replay as paired decisions.
+// Every callback needs a valid recorded pr/pm pair, explicit contiguous source ranges, the matching
+// full WAV, recorded Silero thresholds, and no model fallback. Fixture warmup is not supported.
+function pairedModelReplayRefusal(session, normalized, { fromWav, warmup }) {
+  const effectiveSources = [session.config?.effectiveVADSource, normalized.config.effectiveVADSource];
+  const fellBack = effectiveSources.some(source => typeof source === 'string' && source.endsWith('_fallback_dsp'))
+    || session.events.some(event => event.k === 'test_model_error' || event.k === 'adaptive_fallback_dsp');
+  if (fellBack) return 'the session fell back to DSP, so its whisper evidence is incomplete.';
+  if (!fromWav) return 'paired replay needs --from-wav audio to rebuild whisper evidence.';
+  if (warmup) return 'paired replay does not support fixture warmup.';
+  if (session.configIsTelemetry !== true) return 'paired replay needs recorded vad_config telemetry.';
+  const { recorderConfig } = normalized;
+  if (!Number.isFinite(recorderConfig.sileroStartThreshold)
+    || !Number.isFinite(recorderConfig.sileroStopThreshold)) {
+    return 'paired replay needs recorded Silero start and stop thresholds.';
+  }
+  if (session.frames.length === 0) return 'paired replay needs telemetry frames.';
+  let previousEnd = null;
+  for (const frame of session.frames) {
+    const label = frame.q ?? '?';
+    if (recordedSileroDecision({ pr: frame.pr, pm: frame.pm }, recorderConfig) === null) {
+      return `frame ${label} has no valid recorded Silero pair (pr/pm).`;
+    }
+    const start = sourceStartValue(frame);
+    const end = sourceEndValue(frame);
+    if (!Number.isInteger(start) || !Number.isInteger(end)) {
+      return `frame ${label} lacks explicit source ranges.`;
+    }
+    if (previousEnd !== null && start !== previousEnd) {
+      return `frame ${label} breaks source-range contiguity.`;
+    }
+    previousEnd = end;
+  }
+  if (previousEnd > fromWav.samples.length) {
+    return 'the WAV is shorter than the telemetry source ranges.';
+  }
+  return null;
+}
+
+// Per-callback replay inputs. The recorded smoothed decision replaces re-smoothing, and the
+// subframes and raw PCM come from framesFromWav.
+function recordedModelInputs(source, recorderConfig) {
+  return {
+    sileroDecision: recordedSileroDecision({ pr: source.pr, pm: source.pm }, recorderConfig),
+    adaptiveSubframes: source.adaptiveSubframes ?? null,
+    rawSamples: source.rawSamples ?? null,
+  };
+}
+
 export function replaySession(session, configInput = session.config, {
   fromWav = null,
   sourceSampleOffset = 0,
@@ -1141,6 +1261,8 @@ export function replaySession(session, configInput = session.config, {
   labels = [],
   compare = true,
   onFrameDiagnostic = null,
+  adaptiveRescue = true,
+  alternativeOnset = true,
 } = {}) {
   const normalized = normalizeConfig(
     session.configIsTelemetry && configInput === session.config
@@ -1164,16 +1286,19 @@ export function replaySession(session, configInput = session.config, {
     normalized.config.vadSource,
     normalized.config.effectiveVADSource,
   ];
-  if (adaptiveSourceFields.some(isAdaptiveSource)) {
-    // Adaptive sessions carry whisper-detector evidence the DSP-only engine cannot reproduce.
-    // Never replay them silently as DSP, even without probability telemetry.
-    return {
-      status: 'unsupported_skipped',
-      reason: 'Adaptive-sourced sessions cannot be replayed by the DSP-only VAD replay engine.',
-      config: normalized.config,
-    };
-  }
-  if (sessionSource === 'silero' || configuredSource === 'silero' || hasSileroProbabilities) {
+  const modelReplay = adaptiveSourceFields.some(isAdaptiveSource);
+  if (modelReplay) {
+    // Adaptive and Test need whisper evidence the DSP-only engine cannot reproduce. They replay
+    // only as paired recorded decisions with WAV audio; any other case keeps the explicit skip.
+    const refusal = pairedModelReplayRefusal(session, normalized, { fromWav, warmup });
+    if (refusal) {
+      return {
+        status: 'unsupported_skipped',
+        reason: `Adaptive-sourced sessions cannot be replayed by the DSP-only VAD replay engine: ${refusal}`,
+        config: normalized.config,
+      };
+    }
+  } else if (sessionSource === 'silero' || configuredSource === 'silero' || hasSileroProbabilities) {
     return {
       status: 'unsupported_skipped',
       reason: 'Silero-sourced sessions cannot be replayed by the DSP-only VAD replay engine.',
@@ -1191,6 +1316,8 @@ export function replaySession(session, configInput = session.config, {
   let eventTime = 0;
   const harness = makeRecorderHarness({
     ...harnessOptions(normalized, session),
+    adaptiveRescueEnabled: adaptiveRescue,
+    alternativeOnsetEnabled: alternativeOnset,
     onFrame: record => generatedFrames.push(makeTimelineFrame(record, eventTime)),
     onEvent: event => generatedEvents.push({ ...event, time: event.time ?? eventTime }),
   });
@@ -1201,6 +1328,7 @@ export function replaySession(session, configInput = session.config, {
     eventTime = time + duration;
     const frameResult = harness.drive(asFiniteNumber(source.db, 'frame db'), duration, {
       highBandRatioDb: Number.isFinite(source.hbr) ? source.hbr : null,
+      ...(modelReplay ? recordedModelInputs(source, normalized.recorderConfig) : {}),
     });
     if (typeof onFrameDiagnostic === 'function') {
       onFrameDiagnostic({
@@ -1496,6 +1624,7 @@ function replayFixtures(options, baseConfig) {
           warmup: fixture.metadata.warmup ?? null,
           labels: options.labels,
           compare: false,
+          adaptiveRescue: options.adaptiveRescue, alternativeOnset: options.alternativeOnset,
         });
         const run = {
           caseId: fixture.caseId,
@@ -1587,6 +1716,7 @@ export function main(argv = process.argv.slice(2)) {
     const replay = replaySession(session, config, {
       fromWav: wav,
       labels: options.labels,
+      adaptiveRescue: options.adaptiveRescue, alternativeOnset: options.alternativeOnset,
       compare: options.set.length === 0 && options.sweep.length === 0,
     });
     results.push({
