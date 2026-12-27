@@ -324,7 +324,7 @@ private actor ServerProbeState {
         }
         let releaseOwnedClaim = {
             if ownsHalfOpenClaim {
-                halfOpenClaims[server] = nil
+                self.halfOpenClaims[server] = nil
             }
         }
 
