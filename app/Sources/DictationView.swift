@@ -153,10 +153,23 @@ struct DictationView: View {
 
             if viewModel.activeModeIsLiveStream,
                viewModel.streamConnectionNotice != nil {
+                if viewModel.streamConnectionRetryInProgress {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Retrying connection in progress")
+                } else if viewModel.canRetryStreamConnection(for: requestId) {
+                    Button("Retry connection") {
+                        viewModel.retryStreamConnection(for: requestId)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityHint("Tries the configured streaming servers again without losing the recording.")
+                }
+
                 Button("Stop") {
                     Task { await viewModel.stop(expectedID: requestId) }
                 }
                 .buttonStyle(.borderedProminent)
+                .accessibilityLabel("Stop")
             }
 
             Button("Cancel") {
@@ -168,7 +181,9 @@ struct DictationView: View {
             .font(.subheadline)
             .foregroundColor(.secondary)
             .padding(.top, 8)
+            .accessibilityLabel("Cancel")
         }
+        .frame(maxWidth: .infinity)
     }
 
     private var recordingContent: some View {

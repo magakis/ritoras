@@ -163,6 +163,14 @@ struct ServerSelectionResult: Sendable {
     let usedPinnedServerPreflight: Bool
 }
 
+/// Identity captured when a stream connection is admitted so a completion
+/// cannot mutate breaker state after a path reset or a newer success.
+struct ServerConnectionPermit: Sendable {
+    let server: String
+    let pathGeneration: UInt64
+    let targetGeneration: UInt64
+}
+
 private struct PersistedServerRankingEntry: Codable, Sendable {
     let server: String
     let modelLoaded: Bool?
@@ -183,10 +191,28 @@ private enum ServerProbeStateDefaults {
     static let circuitBreakersKey = "ritoras.serverProbe.breakers.v1"
 }
 
-private enum ServerProbeStart: Sendable {
+private enum ServerProbeAdmissionKind: Sendable {
     case ready
     case halfOpen
     case skipped(reason: String, openUntil: Date?)
+}
+
+private struct ServerProbeAdmission: Sendable {
+    let kind: ServerProbeAdmissionKind
+    let pathGeneration: UInt64
+    let targetGeneration: UInt64
+    let claimToken: UUID?
+
+    var isHalfOpen: Bool {
+        if case .halfOpen = kind { return true }
+        return false
+    }
+}
+
+private struct ServerProbeClaim: Sendable, Equatable {
+    let token: UUID
+    let pathGeneration: UInt64
+    let targetGeneration: UInt64
 }
 
 private enum ServerProbeBreakerTransition: Sendable {
@@ -199,7 +225,9 @@ private actor ServerProbeState {
     static let shared = ServerProbeState()
 
     private var breakerRecords: [String: ServerCircuitBreakerRecord] = [:]
-    private var halfOpenServers: Set<String> = []
+    private var halfOpenClaims: [String: ServerProbeClaim] = [:]
+    private var targetGenerations: [String: UInt64] = [:]
+    private var pathGeneration: UInt64 = 0
     private var latestFailureTelemetry: KeyboardServicesFailureTelemetrySnapshot?
 
     private init() {
@@ -239,27 +267,66 @@ private actor ServerProbeState {
         }
     }
 
-    func beginProbe(server: String) -> ServerProbeStart {
+    func beginProbe(server: String) -> ServerProbeAdmission {
+        let path = pathGeneration
+        let target = currentTargetGeneration(for: server)
         let breaker = breakerRecords[server]
         if let openUntil = breaker?.openUntil, openUntil > Date() {
-            return .skipped(reason: "cooldown", openUntil: openUntil)
+            return ServerProbeAdmission(
+                kind: .skipped(reason: "cooldown", openUntil: openUntil),
+                pathGeneration: path,
+                targetGeneration: target,
+                claimToken: nil)
         }
 
         if breaker?.openUntil != nil {
-            guard !halfOpenServers.contains(server) else {
-                return .skipped(reason: "half-open-in-flight", openUntil: breaker?.openUntil)
+            if let claim = halfOpenClaims[server],
+               claim.pathGeneration == path,
+               claim.targetGeneration == target {
+                return ServerProbeAdmission(
+                    kind: .skipped(reason: "half-open-in-flight", openUntil: breaker?.openUntil),
+                    pathGeneration: path,
+                    targetGeneration: target,
+                    claimToken: nil)
             }
-            halfOpenServers.insert(server)
-            return .halfOpen
+            let token = UUID()
+            halfOpenClaims[server] = ServerProbeClaim(
+                token: token,
+                pathGeneration: path,
+                targetGeneration: target)
+            return ServerProbeAdmission(
+                kind: .halfOpen,
+                pathGeneration: path,
+                targetGeneration: target,
+                claimToken: token)
         }
-        return .ready
+        return ServerProbeAdmission(
+            kind: .ready,
+            pathGeneration: path,
+            targetGeneration: target,
+            claimToken: nil)
     }
 
     func finishProbe(
         server: String,
-        completion: ServerProbeCompletion
+        completion: ServerProbeCompletion,
+        pathGeneration: UInt64,
+        targetGeneration: UInt64,
+        claimToken: UUID?
     ) -> ServerProbeBreakerTransition? {
-        let wasHalfOpen = halfOpenServers.remove(server) != nil
+        guard pathGeneration == self.pathGeneration else { return nil }
+        guard targetGeneration == currentTargetGeneration(for: server) else { return nil }
+        let claim = halfOpenClaims[server]
+        var ownsHalfOpenClaim = false
+        if let claimToken {
+            guard claim?.token == claimToken else { return nil }
+            ownsHalfOpenClaim = true
+        }
+        let releaseOwnedClaim = {
+            if ownsHalfOpenClaim {
+                halfOpenClaims[server] = nil
+            }
+        }
 
         var breaker = breakerRecords[server] ?? ServerCircuitBreakerRecord(
             consecutiveFailures: 0,
@@ -267,13 +334,15 @@ private actor ServerProbeState {
         )
         switch completion {
         case .roundDeadlineCutoff, .cancelled, .invalidURL:
+            releaseOwnedClaim()
             return nil
         case .transportFailure:
-            if !wasHalfOpen, let openUntil = breaker.openUntil, openUntil > Date() {
+            // An open breaker is retained unless this probe owns the half-open claim.
+            if !ownsHalfOpenClaim, breaker.openUntil != nil {
                 return nil
             }
             breaker.consecutiveFailures += 1
-            if wasHalfOpen || breaker.consecutiveFailures >= SharedConfig.Defaults.serverProbeBreakerFailureThreshold {
+            if ownsHalfOpenClaim || breaker.consecutiveFailures >= SharedConfig.Defaults.serverProbeBreakerFailureThreshold {
                 let until = Date().addingTimeInterval(SharedConfig.Defaults.serverProbeBreakerCooldownSeconds)
                 breaker.consecutiveFailures = max(
                     breaker.consecutiveFailures,
@@ -281,8 +350,9 @@ private actor ServerProbeState {
                 )
                 breaker.openUntil = until
                 breakerRecords[server] = breaker
+                releaseOwnedClaim()
                 persistBreakers()
-                return wasHalfOpen
+                return ownsHalfOpenClaim
                     ? .reopened(failures: breaker.consecutiveFailures, until: until)
                     : .opened(failures: breaker.consecutiveFailures, until: until)
             }
@@ -290,17 +360,44 @@ private actor ServerProbeState {
             persistBreakers()
             return nil
         case .response:
+            releaseOwnedClaim()
             let recovered = breaker.consecutiveFailures > 0 || breaker.openUntil != nil
             breaker.consecutiveFailures = 0
             breaker.openUntil = nil
             breakerRecords[server] = breaker
+            targetGenerations[server] = currentTargetGeneration(for: server) &+ 1
             persistBreakers()
             return recovered ? .closed : nil
         }
     }
 
-    func canConnect(server: String) -> Bool {
-        breakerRecords[server]?.openUntil == nil
+    func connectionPermit(server: String, ignoringCooldown: Bool) -> ServerConnectionPermit? {
+        guard ignoringCooldown || breakerRecords[server]?.openUntil == nil else { return nil }
+        return ServerConnectionPermit(
+            server: server,
+            pathGeneration: pathGeneration,
+            targetGeneration: currentTargetGeneration(for: server)
+        )
+    }
+
+    func connectionPermitIgnoringCooldown(server: String) -> ServerConnectionPermit {
+        ServerConnectionPermit(
+            server: server,
+            pathGeneration: pathGeneration,
+            targetGeneration: currentTargetGeneration(for: server)
+        )
+    }
+
+    func resetBreakersForPathChange() {
+        pathGeneration &+= 1
+        breakerRecords.removeAll()
+        halfOpenClaims.removeAll()
+        targetGenerations.removeAll()
+        persistBreakers()
+    }
+
+    private func currentTargetGeneration(for server: String) -> UInt64 {
+        targetGenerations[server] ?? 0
     }
 
     func acceptFailureTelemetry(
@@ -395,6 +492,11 @@ private actor ServerProbeState {
 private struct ServerProbeCandidate: Sendable {
     let server: String
     let configuredIndex: Int
+    let admission: ServerProbeAdmission
+
+    var pathGeneration: UInt64 { admission.pathGeneration }
+    var targetGeneration: UInt64 { admission.targetGeneration }
+    var claimToken: UUID? { admission.claimToken }
 }
 
 private struct ServerProbeRound: Sendable {
@@ -817,19 +919,40 @@ enum WhisperClient {
         }
     }
 
-    /// Whether the connection loop should avoid a server until its half-open
-    /// status probe succeeds.
-    static func serverCircuitAllowsConnection(_ server: String) async -> Bool {
-        await ServerProbeState.shared.canConnect(server: normalizedServerURL(server))
+    /// Captures the path and target generations for an allowed stream attempt.
+    static func serverConnectionPermit(_ server: String) async -> ServerConnectionPermit? {
+        await ServerProbeState.shared.connectionPermit(
+            server: normalizedServerURL(server),
+            ignoringCooldown: false
+        )
     }
 
-    static func recordStreamConnectionOutcome(server: String, connected: Bool) async {
-        let normalizedServer = normalizedServerURL(server)
+    /// Manual retry and the one-shot automatic bypass ignore cooldowns without
+    /// clearing them globally.
+    static func serverConnectionPermitIgnoringCooldown(_ server: String) async -> ServerConnectionPermit {
+        await ServerProbeState.shared.connectionPermitIgnoringCooldown(
+            server: normalizedServerURL(server)
+        )
+    }
+
+    static func recordStreamConnectionOutcome(
+        _ permit: ServerConnectionPermit,
+        connected: Bool
+    ) async {
         let completion: ServerProbeCompletion = connected ? .response : .transportFailure
         let transition = await ServerProbeState.shared.finishProbe(
-            server: normalizedServer,
-            completion: completion)
-        logBreakerTransition(transition, server: normalizedServer)
+            server: permit.server,
+            completion: completion,
+            pathGeneration: permit.pathGeneration,
+            targetGeneration: permit.targetGeneration,
+            claimToken: nil)
+        logBreakerTransition(transition, server: permit.server)
+    }
+
+    /// Clears breaker failures, cooldowns and half-open claims after a network
+    /// path change without touching ranking or keyboard-services pins.
+    static func resetServerProbeStateForNetworkPathChange() async {
+        await ServerProbeState.shared.resetBreakersForPathChange()
     }
 
     private static func probeServerRound(
@@ -864,16 +987,19 @@ enum WhisperClient {
         var activeCandidates: [ServerProbeCandidate] = []
         for candidate in probeCandidates {
             guard !Task.isCancelled else { break }
-            switch await ServerProbeState.shared.beginProbe(server: candidate.server) {
+            let admission = await ServerProbeState.shared.beginProbe(server: candidate.server)
+            switch admission.kind {
             case .ready:
                 activeCandidates.append(ServerProbeCandidate(
                     server: candidate.server,
-                    configuredIndex: candidate.index
+                    configuredIndex: candidate.index,
+                    admission: admission
                 ))
             case .halfOpen:
                 activeCandidates.append(ServerProbeCandidate(
                     server: candidate.server,
-                    configuredIndex: candidate.index
+                    configuredIndex: candidate.index,
+                    admission: admission
                 ))
                 FileLogger.shared.debug(.network, "server breaker half-open", payload: [
                     "server": candidate.server
@@ -891,11 +1017,25 @@ enum WhisperClient {
             for candidate in activeCandidates {
                 _ = await ServerProbeState.shared.finishProbe(
                     server: candidate.server,
-                    completion: .cancelled
+                    completion: .cancelled,
+                    pathGeneration: candidate.pathGeneration,
+                    targetGeneration: candidate.targetGeneration,
+                    claimToken: candidate.claimToken
                 )
             }
             return emptyProbeRound(servers: candidates.map(\.server), startedAt: roundStart)
         }
+
+        let allAdmittedHalfOpen = !activeCandidates.isEmpty
+            && activeCandidates.allSatisfy { $0.admission.isHalfOpen }
+        let effectiveDeadline: TimeInterval = allAdmittedHalfOpen
+            ? min(SharedConfig.Defaults.serverProbeHalfOpenRecoveryDeadlineSeconds, timeout)
+            : deadline
+        let statusTimeout = min(timeout, effectiveDeadline)
+        let admissionByServer = Dictionary(
+            activeCandidates.map { ($0.server, $0.admission) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         let slotProbeTask: Task<[ServerSlotsProbeOutcome], Never>?
         let probesStartedAt = ProcessInfo.processInfo.systemUptime
@@ -917,14 +1057,14 @@ enum WhisperClient {
         var completedServers: Set<String> = []
         var deadlineExpired = false
         if !activeCandidates.isEmpty {
-            let deadlineNanoseconds = UInt64(max(0.001, deadline) * 1_000_000_000)
+            let deadlineNanoseconds = UInt64(max(0.001, effectiveDeadline) * 1_000_000_000)
             await withTaskGroup(of: ServerProbeRoundEvent.self) { group in
                 for candidate in activeCandidates {
                     group.addTask {
                         .probe(await probeServerStatus(
                             serverURL: candidate.server,
                             configuredIndex: candidate.configuredIndex,
-                            timeout: timeout
+                            timeout: statusTimeout
                         ))
                     }
                 }
@@ -943,27 +1083,37 @@ enum WhisperClient {
                     case .probe(let outcome):
                         completedProbeCount += 1
                         completedServers.insert(outcome.server)
-                        let exceededDeadline = outcome.roundTripTimeMilliseconds > deadline * 1000
+                        let cutoffMilliseconds = effectiveDeadline * 1000
+                        let exceededDeadline = outcome.roundTripTimeMilliseconds > cutoffMilliseconds
                         if exceededDeadline {
                             deadlineExpired = true
                         }
+                        let reachedStatusCutoff = outcome.roundTripTimeMilliseconds >= cutoffMilliseconds
                         let breakerCompletion: ServerProbeCompletion
                         if Task.isCancelled {
                             breakerCompletion = .cancelled
-                        } else if deadlineExpired, case .cancelled = outcome.completion {
+                        } else if exceededDeadline
+                                    || (deadlineExpired && outcome.completion == .cancelled)
+                                    || (outcome.completion == .transportFailure && reachedStatusCutoff) {
                             breakerCompletion = .roundDeadlineCutoff
                         } else {
                             breakerCompletion = outcome.completion
                         }
-                        let transition = await ServerProbeState.shared.finishProbe(
-                            server: outcome.server,
-                            completion: breakerCompletion
-                        )
-                        logBreakerTransition(transition, server: outcome.server)
+                        if let admission = admissionByServer[outcome.server] {
+                            let transition = await ServerProbeState.shared.finishProbe(
+                                server: outcome.server,
+                                completion: breakerCompletion,
+                                pathGeneration: admission.pathGeneration,
+                                targetGeneration: admission.targetGeneration,
+                                claimToken: admission.claimToken
+                            )
+                            logBreakerTransition(transition, server: outcome.server)
+                        }
                         if case .roundDeadlineCutoff = breakerCompletion {
                             FileLogger.shared.debug(.network, "server status probe excluded at round deadline", payload: [
                                 "server": outcome.server,
-                                "elapsed_ms": outcome.roundTripTimeMilliseconds
+                                "elapsed_ms": outcome.roundTripTimeMilliseconds,
+                                "deadline_ms": cutoffMilliseconds
                             ])
                         }
                         if !Task.isCancelled && !exceededDeadline && outcome.isResponse {
@@ -988,7 +1138,10 @@ enum WhisperClient {
             for candidate in activeCandidates where !completedServers.contains(candidate.server) {
                 _ = await ServerProbeState.shared.finishProbe(
                     server: candidate.server,
-                    completion: .cancelled
+                    completion: .cancelled,
+                    pathGeneration: candidate.pathGeneration,
+                    targetGeneration: candidate.targetGeneration,
+                    claimToken: candidate.claimToken
                 )
             }
             return emptyProbeRound(servers: candidates.map(\.server), startedAt: roundStart)
@@ -997,10 +1150,11 @@ enum WhisperClient {
         if deadlineExpired {
             FileLogger.shared.debug(.network, "server selection round deadline expired", payload: [
                 "round": purpose,
-                "deadline_ms": deadline * 1000,
+                "deadline_ms": effectiveDeadline * 1000,
                 "responders": outcomes.values.filter(\.receivedResponse).count,
                 "authenticatedResponders": outcomes.values.filter(\.isAuthenticated).count,
-                "candidateCount": activeCandidates.count
+                "candidateCount": activeCandidates.count,
+                "halfOpenRecovery": allAdmittedHalfOpen
             ])
         }
 

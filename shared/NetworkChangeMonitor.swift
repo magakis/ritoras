@@ -45,12 +45,24 @@ final class NetworkChangeMonitor {
         let interfaceTypes: Set<NWInterface.InterfaceType> = Set(path.availableInterfaces.map { $0.type })
         let signature = (path.status, interfaceTypes)
 
-        if let previous = lastPathSignature, previous == signature {
+        if let previous = lastPathSignature {
+            if previous == signature {
+                return
+            }
+        } else {
+            lastPathSignature = signature
+            FileLogger.shared.debug(.network, "network path baseline recorded", payload: [
+                "status": String(describing: path.status),
+                "interfaces": path.availableInterfaces.map { String(describing: $0.type) }
+            ])
             return
         }
         lastPathSignature = signature
 
         SessionHolder.shared.reset()
+        Task {
+            await WhisperClient.resetServerProbeStateForNetworkPathChange()
+        }
         FileLogger.shared.info(.network, "network path changed, session reset", payload: [
             "status": String(describing: path.status),
             "interfaces": path.availableInterfaces.map { String(describing: $0.type) }

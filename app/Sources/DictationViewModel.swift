@@ -358,6 +358,8 @@ final class DictationViewModel: ObservableObject {
     @Published private(set) var livePartial: String = ""
     @Published private(set) var activeModeLabel: String = ""
     @Published private(set) var streamConnectionNotice: String?
+    @Published private(set) var streamConnectionRetrySessionID: UUID?
+    @Published private(set) var streamConnectionRetryInProgress = false
     @Published private(set) var chunkSplitterState: ChunkSplitterFrameState?
     @Published private(set) var chunkDispatchCount = 0
     @Published private(set) var chunkReviews: [ChunkReviewRecord] = []
@@ -452,6 +454,37 @@ final class DictationViewModel: ObservableObject {
     private var streamConnectGraceSessionID: UUID?
     /// Lets stop skip its connect grace after every candidate is definitively exhausted.
     private var streamConnectWalkFinishedSessionID: UUID?
+    private static let streamRetryableConnectNotice = "Couldn't connect. Retry connection, or stop to save audio."
+
+    private struct StreamConnectionInputs {
+        let sessionID: UUID
+        let mode: SharedConfig.DictationMode
+        let recorder: StreamingAudioRecorder
+        let servers: [String]
+        let aacEnabled: Bool
+        let aacSourceSampleRate: Int
+    }
+
+    private struct StreamConnectionCandidateList {
+        let valid: [String]
+        let rejected: [String]
+    }
+
+    private struct StreamRetryContext {
+        let inputs: StreamConnectionInputs
+        let orderedServers: [String]
+        let probeSelectedServer: String?
+        let candidates: StreamConnectionCandidateList
+    }
+
+    private enum StreamConnectAttemptOutcome {
+        case connected
+        case failed
+        case stale
+    }
+
+    private var streamRetryContext: StreamRetryContext?
+    private var streamConnectWalkID: UUID?
 
     // MARK: - Stream Chunk Queue
 
@@ -1541,7 +1574,7 @@ final class DictationViewModel: ObservableObject {
         chunkSplitterTelemetryWriter = nil
         selectedServer = nil
         streamConnectionNotice = nil
-        streamConnectWalkFinishedSessionID = nil
+        clearStreamRetryContext(abandonWalk: true)
         phase = .connecting
         if await shouldAbortStartingSession(id) { return }
         FileLogger.shared.info(.transcription, "dictation connecting", payload: [
@@ -1773,15 +1806,14 @@ final class DictationViewModel: ObservableObject {
                 recordingStartTime = Date()
                 streamConnectionNotice = "Connecting to a streaming server…"
 
-                streamConnectTask = Task { [weak self] in
-                    await self?.runStreamConnectLoop(
-                        sessionID: id,
-                        mode: mode,
-                        recorder: recorder,
-                        servers: config.servers,
-                        aacEnabled: streamAacEnabled,
-                        aacSourceSampleRate: streamAacSourceSampleRate)
-                }
+                let inputs = StreamConnectionInputs(
+                    sessionID: id,
+                    mode: mode,
+                    recorder: recorder,
+                    servers: config.servers,
+                    aacEnabled: streamAacEnabled,
+                    aacSourceSampleRate: streamAacSourceSampleRate)
+                startStreamConnectWalk(inputs)
                 UIApplication.shared.isIdleTimerDisabled = true
                 return
             } catch {
@@ -1872,15 +1904,14 @@ final class DictationViewModel: ObservableObject {
             recordingStartTime = Date()
             streamConnectionNotice = "Connecting to a streaming server…"
 
-            streamConnectTask = Task { [weak self] in
-                await self?.runStreamConnectLoop(
-                    sessionID: id,
-                    mode: .unifiedStream,
-                    recorder: recorder,
-                    servers: servers,
-                    aacEnabled: false,
-                    aacSourceSampleRate: SharedConfig.Defaults.streamAacSourceSampleRateDefault)
-            }
+            let inputs = StreamConnectionInputs(
+                sessionID: id,
+                mode: .unifiedStream,
+                recorder: recorder,
+                servers: servers,
+                aacEnabled: false,
+                aacSourceSampleRate: SharedConfig.Defaults.streamAacSourceSampleRateDefault)
+            startStreamConnectWalk(inputs)
             UIApplication.shared.isIdleTimerDisabled = true
             return true
         } catch {
@@ -1930,6 +1961,7 @@ final class DictationViewModel: ObservableObject {
         // Synchronous teardown. Clearing streamRecorder makes canAttemptStreamConnection
         // refuse any connect that is still in flight, and .transcribing blocks a second stop.
         phase = .transcribing
+        clearStreamRetryContext(abandonWalk: true)
         streamConnectTask?.cancel()
         streamConnectTask = nil
         chunkConsumerTask?.cancel()
@@ -1952,17 +1984,25 @@ final class DictationViewModel: ObservableObject {
         }
     }
 
-    private func runStreamConnectLoop(
-        sessionID: UUID,
-        mode: SharedConfig.DictationMode,
-        recorder: StreamingAudioRecorder,
-        servers: [String],
-        aacEnabled: Bool,
-        aacSourceSampleRate: Int
-    ) async {
+    private func startStreamConnectWalk(_ inputs: StreamConnectionInputs) {
+        let walkID = UUID()
+        streamConnectWalkID = walkID
+        streamRetryContext = nil
+        streamConnectionRetrySessionID = nil
+        streamConnectionRetryInProgress = false
+        streamConnectWalkFinishedSessionID = nil
+        streamConnectTask = Task { [weak self] in
+            await self?.runStreamConnectLoop(inputs: inputs, walkID: walkID)
+        }
+    }
+
+    private func runStreamConnectLoop(inputs: StreamConnectionInputs, walkID: UUID) async {
+        let sessionID = inputs.sessionID
+        let recorder = inputs.recorder
         let selection = await serverSelectionTask?.value
+        guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else { return }
         let probeResult = selection?.server
-        let trimmedServers = servers
+        let trimmedServers = inputs.servers
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
             .filter { !$0.isEmpty }
 
@@ -1978,7 +2018,15 @@ final class DictationViewModel: ObservableObject {
             orderedServers = trimmedServers
         }
 
-        guard canAttemptStreamConnection(sessionID: sessionID, recorder: recorder) else { return }
+        guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else { return }
+
+        let candidates = buildStreamConnectCandidates(orderedServers: orderedServers, inputs: inputs)
+        let retryContext = StreamRetryContext(
+            inputs: inputs,
+            orderedServers: orderedServers,
+            probeSelectedServer: probeResult,
+            candidates: candidates)
+        streamRetryContext = retryContext
 
         FileLogger.shared.info(.network, "Stream: server candidate order", payload: [
             "jobId": sessionID.uuidString,
@@ -1995,17 +2043,25 @@ final class DictationViewModel: ObservableObject {
                 message: "No streaming servers configured. Stop to save audio or cancel.")
             return
         }
+        logRejectedStreamCandidates(candidates.rejected, sessionID: sessionID)
+        guard !candidates.valid.isEmpty else {
+            finishStreamConnectWalk(
+                sessionID: sessionID,
+                message: "No valid streaming server URL. Stop to save audio or cancel.")
+            return
+        }
 
         var retryDelay: TimeInterval = 1.0
         var round = 0
         var attemptNumber = 0
+        var walkActualConnectCount = 0
+        var automaticBypassUsed = false
         while true {
             round += 1
             var attemptedCount = 0
-            var validCandidateCount = 0
-            for server in orderedServers {
-                guard canAttemptStreamConnection(sessionID: sessionID, recorder: recorder) else { return }
-                guard await WhisperClient.serverCircuitAllowsConnection(server) else {
+            for server in candidates.valid {
+                guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else { return }
+                guard let permit = await WhisperClient.serverConnectionPermit(server) else {
                     FileLogger.shared.debug(.network, "Stream: server skipped by breaker", payload: [
                         "jobId": sessionID.uuidString,
                         "server": server,
@@ -2013,132 +2069,243 @@ final class DictationViewModel: ObservableObject {
                     ], session: .init(id: sessionID))
                     continue
                 }
-                guard canAttemptStreamConnection(sessionID: sessionID, recorder: recorder) else { return }
+                guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else { return }
 
-                let attemptStart = Date()
-                attemptedCount += 1
                 attemptNumber += 1
-                FileLogger.shared.debug(.network, "Stream: connect attempt", payload: [
-                    "jobId": sessionID.uuidString,
-                    "server": server,
-                    "attempt": attemptNumber,
-                    "round": round
-                ], session: .init(id: sessionID))
-                guard let candidate = WhisperStreamClient(
-                    baseURL: server,
-                    dictationID: sessionID,
-                    mode: mode,
-                    aacEnabled: aacEnabled,
-                    aacSourceSampleRate: aacSourceSampleRate) else {
-                    let elapsed = Date().timeIntervalSince(attemptStart) * 1000
-                    FileLogger.shared.debug(.network, "Stream: invalid server URL",
-                                            payload: ["jobId": sessionID.uuidString,
-                                                      "server": server,
-                                                      "outcome": "failed",
-                                                      "attempt": attemptNumber,
-                                                      "round": round,
-                                                      "elapsed_ms": elapsed,
-                                                      "error": "Invalid server URL"], session: .init(id: sessionID))
-                    continue
-                }
-                validCandidateCount += 1
-
-                do {
-                    try await candidate.connect(timeout: Self.streamConnectAttemptTimeout)
-                    let elapsed = Date().timeIntervalSince(attemptStart) * 1000
-                    FileLogger.shared.info(.network, "Stream: server connect succeeded",
-                                           payload: ["jobId": sessionID.uuidString,
-                                                     "server": server,
-                                                     "outcome": "connected",
-                                                     "attempt": attemptNumber,
-                                                     "round": round,
-                                                     "elapsed_ms": elapsed], session: .init(id: sessionID))
-                    guard canAttemptStreamConnection(sessionID: sessionID, recorder: recorder) else {
-                        FileLogger.shared.debug(.network, "Stream: connected client discarded as stale",
-                                                payload: ["jobId": sessionID.uuidString,
-                                                          "server": server,
-                                                          "outcome": "discarded_as_stale",
-                                                          "attempt": attemptNumber,
-                                                          "round": round], session: .init(id: sessionID))
-                        await candidate.disconnect()
-                        return
-                    }
-                    await WhisperClient.recordStreamConnectionOutcome(
-                        server: server,
-                        connected: true)
-                    if probeResult?.trimmingCharacters(in: CharacterSet(charactersIn: "/")) != server {
-                        Task.detached(priority: .utility) {
-                            await WhisperClient.warmup(serverURL: server)
-                        }
-                    }
-                    setPinnedServer(server, for: sessionID)
-                    await beginStreamingSession(
-                        client: candidate,
-                        sessionID: sessionID,
-                        recorder: recorder,
-                        serverURL: server,
-                        aacSourceSampleRate: aacSourceSampleRate)
+                attemptedCount += 1
+                walkActualConnectCount += 1
+                let outcome = await attemptStreamConnect(
+                    server: server,
+                    inputs: inputs,
+                    context: retryContext,
+                    permit: permit,
+                    walkID: walkID,
+                    attemptNumber: attemptNumber,
+                    round: round,
+                    attemptKind: "automatic",
+                    retryNotice: "Could not connect to a streaming server. Retrying…")
+                switch outcome {
+                case .connected, .stale:
                     return
-                } catch {
-                    let elapsed = Date().timeIntervalSince(attemptStart) * 1000
-                    FileLogger.shared.debug(.network, "Stream: server connect failed",
-                                            payload: ["jobId": sessionID.uuidString,
-                                                      "server": server,
-                                                      "outcome": "failed",
-                                                      "elapsed_ms": elapsed,
-                                                      "error": String(error.localizedDescription.prefix(160)),
-                                                      "attempt": attemptNumber,
-                                                      "round": round], session: .init(id: sessionID))
-                    if !Task.isCancelled,
-                       isStreamConnectTransportFailure(error) {
-                        await WhisperClient.recordStreamConnectionOutcome(
-                            server: server,
-                            connected: false)
-                    }
-                    if activeID == sessionID, phase == .connecting {
-                        streamConnectionNotice = "Could not connect to a streaming server. Retrying…"
-                    }
-                    await candidate.disconnect()
+                case .failed:
+                    guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else { return }
                 }
             }
 
             if attemptedCount == 0 {
+                if walkActualConnectCount == 0,
+                   !automaticBypassUsed,
+                   let bypassServer = candidates.valid.first {
+                    automaticBypassUsed = true
+                    let permit = await WhisperClient.serverConnectionPermitIgnoringCooldown(bypassServer)
+                    guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else { return }
+                    attemptNumber += 1
+                    walkActualConnectCount += 1
+                    let outcome = await attemptStreamConnect(
+                        server: bypassServer,
+                        inputs: inputs,
+                        context: retryContext,
+                        permit: permit,
+                        walkID: walkID,
+                        attemptNumber: attemptNumber,
+                        round: round,
+                        attemptKind: "automatic-bypass",
+                        retryNotice: nil)
+                    switch outcome {
+                    case .connected, .stale:
+                        return
+                    case .failed:
+                        guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else { return }
+                        finishStreamConnectWalk(
+                            sessionID: sessionID,
+                            message: Self.streamRetryableConnectNotice)
+                        return
+                    }
+                }
                 finishStreamConnectWalk(
                     sessionID: sessionID,
-                    message: "Couldn't connect. Stop to save audio or cancel.")
-                return
-            }
-            if validCandidateCount == 0 {
-                finishStreamConnectWalk(
-                    sessionID: sessionID,
-                    message: "No valid streaming server URL. Stop to save audio or cancel.")
+                    message: Self.streamRetryableConnectNotice)
                 return
             }
 
             var hasConnectableServer = false
-            for server in orderedServers {
-                if await WhisperClient.serverCircuitAllowsConnection(server) {
+            for server in candidates.valid {
+                if await WhisperClient.serverConnectionPermit(server) != nil {
                     hasConnectableServer = true
                     break
                 }
             }
-            guard !Task.isCancelled, activeID == sessionID else { return }
+            guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else { return }
             if !hasConnectableServer {
                 finishStreamConnectWalk(
                     sessionID: sessionID,
-                    message: "Couldn't connect. Stop to save audio or cancel.")
+                    message: Self.streamRetryableConnectNotice)
                 return
             }
 
             FileLogger.shared.debug(.network, "Stream: connect round failed",
                                     payload: ["jobId": sessionID.uuidString,
-                                              "server": orderedServers.first ?? "none",
+                                              "server": candidates.valid.first ?? "none",
                                               "round": round,
                                               "attemptedCount": attemptedCount,
                                               "nextBackoffSeconds": retryDelay], session: .init(id: sessionID))
             try? await Task.sleep(nanoseconds: UInt64(retryDelay * 1_000_000_000))
-            if Task.isCancelled { return }
+            guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else { return }
             retryDelay = min(retryDelay * 2.0, 8.0)
+        }
+    }
+
+    private func buildStreamConnectCandidates(
+        orderedServers: [String],
+        inputs: StreamConnectionInputs
+    ) -> StreamConnectionCandidateList {
+        var seen: Set<String> = []
+        var valid: [String] = []
+        var rejected: [String] = []
+        for server in orderedServers {
+            let normalized = server.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !normalized.isEmpty, seen.insert(normalized).inserted else { continue }
+            let parseable = WhisperStreamClient(
+                baseURL: normalized,
+                dictationID: inputs.sessionID,
+                mode: inputs.mode,
+                aacEnabled: inputs.aacEnabled,
+                aacSourceSampleRate: inputs.aacSourceSampleRate) != nil
+            if parseable {
+                valid.append(normalized)
+            } else {
+                rejected.append(normalized)
+            }
+        }
+        return StreamConnectionCandidateList(valid: valid, rejected: rejected)
+    }
+
+    private func logRejectedStreamCandidates(_ rejected: [String], sessionID: UUID) {
+        for server in rejected {
+            FileLogger.shared.debug(.network, "Stream: invalid server URL",
+                                    payload: ["jobId": sessionID.uuidString,
+                                              "server": server,
+                                              "outcome": "failed",
+                                              "error": "Invalid server URL"],
+                                    session: .init(id: sessionID))
+        }
+    }
+
+    private func ownsStreamConnectWalk(
+        _ walkID: UUID,
+        sessionID: UUID,
+        recorder: StreamingAudioRecorder
+    ) -> Bool {
+        streamConnectWalkID == walkID
+            && canAttemptStreamConnection(sessionID: sessionID, recorder: recorder)
+    }
+
+    private func attemptStreamConnect(
+        server: String,
+        inputs: StreamConnectionInputs,
+        context: StreamRetryContext,
+        permit: ServerConnectionPermit,
+        walkID: UUID,
+        attemptNumber: Int,
+        round: Int,
+        attemptKind: String,
+        retryNotice: String?
+    ) async -> StreamConnectAttemptOutcome {
+        let sessionID = inputs.sessionID
+        let recorder = inputs.recorder
+        let attemptStart = Date()
+        guard let candidate = WhisperStreamClient(
+            baseURL: server,
+            dictationID: sessionID,
+            mode: inputs.mode,
+            aacEnabled: inputs.aacEnabled,
+            aacSourceSampleRate: inputs.aacSourceSampleRate) else {
+            let elapsed = Date().timeIntervalSince(attemptStart) * 1000
+            FileLogger.shared.debug(.network, "Stream: invalid server URL",
+                                    payload: ["jobId": sessionID.uuidString,
+                                              "server": server,
+                                              "outcome": "failed",
+                                              "attempt": attemptNumber,
+                                              "round": round,
+                                              "elapsed_ms": elapsed,
+                                              "error": "Invalid server URL"],
+                                    session: .init(id: sessionID))
+            return .failed
+        }
+        FileLogger.shared.debug(.network, "Stream: connect attempt", payload: [
+            "jobId": sessionID.uuidString,
+            "server": server,
+            "attempt": attemptNumber,
+            "round": round,
+            "attemptKind": attemptKind
+        ], session: .init(id: sessionID))
+
+        do {
+            try await candidate.connect(timeout: Self.streamConnectAttemptTimeout)
+            let elapsed = Date().timeIntervalSince(attemptStart) * 1000
+            FileLogger.shared.info(.network, "Stream: server connect succeeded",
+                                   payload: ["jobId": sessionID.uuidString,
+                                             "server": server,
+                                             "outcome": "connected",
+                                             "attempt": attemptNumber,
+                                             "round": round,
+                                             "attemptKind": attemptKind,
+                                             "elapsed_ms": elapsed], session: .init(id: sessionID))
+            guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else {
+                FileLogger.shared.debug(.network, "Stream: connected client discarded as stale",
+                                        payload: ["jobId": sessionID.uuidString,
+                                                  "server": server,
+                                                  "outcome": "discarded_as_stale",
+                                                  "attempt": attemptNumber,
+                                                  "round": round], session: .init(id: sessionID))
+                await candidate.disconnect()
+                return .stale
+            }
+            await WhisperClient.recordStreamConnectionOutcome(permit, connected: true)
+            guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else {
+                FileLogger.shared.debug(.network, "Stream: connected client discarded as stale",
+                                        payload: ["jobId": sessionID.uuidString,
+                                                  "server": server,
+                                                  "outcome": "discarded_as_stale",
+                                                  "attempt": attemptNumber,
+                                                  "round": round], session: .init(id: sessionID))
+                await candidate.disconnect()
+                return .stale
+            }
+            if context.probeSelectedServer?.trimmingCharacters(in: CharacterSet(charactersIn: "/")) != server {
+                Task.detached(priority: .utility) {
+                    await WhisperClient.warmup(serverURL: server)
+                }
+            }
+            setPinnedServer(server, for: sessionID)
+            let attached = await beginStreamingSession(
+                client: candidate,
+                sessionID: sessionID,
+                recorder: recorder,
+                serverURL: server,
+                aacSourceSampleRate: inputs.aacSourceSampleRate)
+            return attached ? .connected : .stale
+        } catch {
+            let elapsed = Date().timeIntervalSince(attemptStart) * 1000
+            FileLogger.shared.debug(.network, "Stream: server connect failed",
+                                    payload: ["jobId": sessionID.uuidString,
+                                              "server": server,
+                                              "outcome": "failed",
+                                              "elapsed_ms": elapsed,
+                                              "error": String(error.localizedDescription.prefix(160)),
+                                              "attempt": attemptNumber,
+                                              "round": round,
+                                              "attemptKind": attemptKind], session: .init(id: sessionID))
+            if !Task.isCancelled,
+               isStreamConnectTransportFailure(error) {
+                await WhisperClient.recordStreamConnectionOutcome(permit, connected: false)
+            }
+            await candidate.disconnect()
+            guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: recorder) else { return .stale }
+            if let retryNotice, activeID == sessionID, phase == .connecting {
+                streamConnectionNotice = retryNotice
+            }
+            return .failed
         }
     }
 
@@ -2146,6 +2313,105 @@ final class DictationViewModel: ObservableObject {
         guard activeID == sessionID else { return }
         streamConnectionNotice = message
         streamConnectWalkFinishedSessionID = sessionID
+        streamConnectionRetryInProgress = false
+        if let context = streamRetryContext,
+           context.inputs.sessionID == sessionID,
+           !context.candidates.valid.isEmpty,
+           phase == .connecting,
+           streamConnectGraceSessionID == nil,
+           let recorder = streamRecorder,
+           recorder === context.inputs.recorder {
+            streamConnectionRetrySessionID = sessionID
+        } else {
+            streamConnectionRetrySessionID = nil
+        }
+    }
+
+    private func clearStreamRetryContext(abandonWalk: Bool) {
+        streamRetryContext = nil
+        streamConnectionRetrySessionID = nil
+        streamConnectionRetryInProgress = false
+        if abandonWalk {
+            streamConnectWalkID = nil
+            streamConnectWalkFinishedSessionID = nil
+        }
+    }
+
+    /// Whether a finished live connection walk for this still-recording session
+    /// can be re-run without losing buffered speech.
+    func canRetryStreamConnection(for requestID: UUID) -> Bool {
+        guard let context = streamRetryContext,
+              context.inputs.sessionID == requestID,
+              let recorder = streamRecorder,
+              recorder === context.inputs.recorder,
+              activeID == requestID,
+              canContinueSession(requestID),
+              phase == .connecting,
+              streamConnectWalkFinishedSessionID == requestID,
+              streamConnectionRetrySessionID == requestID,
+              !streamConnectionRetryInProgress,
+              !context.candidates.valid.isEmpty
+        else { return false }
+        return true
+    }
+
+    /// Claims the retry synchronously before suspending so repeated taps cannot
+    /// start overlapping walks.
+    func retryStreamConnection(for requestID: UUID) {
+        guard canRetryStreamConnection(for: requestID),
+              let context = streamRetryContext,
+              context.inputs.sessionID == requestID
+        else { return }
+        let walkID = UUID()
+        streamConnectWalkID = walkID
+        streamConnectWalkFinishedSessionID = nil
+        streamConnectionRetrySessionID = nil
+        streamConnectionRetryInProgress = true
+        streamConnectionNotice = "Retrying connection…"
+        streamConnectTask = Task { [weak self] in
+            await self?.runManualStreamRetry(context: context, walkID: walkID)
+        }
+    }
+
+    private func runManualStreamRetry(context: StreamRetryContext, walkID: UUID) async {
+        let inputs = context.inputs
+        let sessionID = inputs.sessionID
+        let servers = context.candidates.valid
+        guard !servers.isEmpty else {
+            guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: inputs.recorder) else { return }
+            finishStreamConnectWalk(sessionID: sessionID, message: Self.streamRetryableConnectNotice)
+            return
+        }
+
+        var attemptNumber = 0
+        for server in servers {
+            guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: inputs.recorder) else { return }
+            attemptNumber += 1
+            let permit = await WhisperClient.serverConnectionPermitIgnoringCooldown(server)
+            guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: inputs.recorder) else { return }
+            let outcome = await attemptStreamConnect(
+                server: server,
+                inputs: inputs,
+                context: context,
+                permit: permit,
+                walkID: walkID,
+                attemptNumber: attemptNumber,
+                round: 1,
+                attemptKind: "manual-retry",
+                retryNotice: nil)
+            guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: inputs.recorder) else { return }
+            switch outcome {
+            case .connected, .stale:
+                return
+            case .failed:
+                continue
+            }
+        }
+
+        guard ownsStreamConnectWalk(walkID, sessionID: sessionID, recorder: inputs.recorder),
+              activeID == sessionID
+        else { return }
+        finishStreamConnectWalk(sessionID: sessionID, message: Self.streamRetryableConnectNotice)
     }
 
     private func isStreamConnectTransportFailure(_ error: Error) -> Bool {
@@ -2158,13 +2424,14 @@ final class DictationViewModel: ObservableObject {
         }
     }
 
+    @discardableResult
     private func beginStreamingSession(
         client: WhisperStreamClient,
         sessionID: UUID,
         recorder: StreamingAudioRecorder,
         serverURL: String,
         aacSourceSampleRate: Int
-    ) async {
+    ) async -> Bool {
         // Accept a late client only while stop() is explicitly waiting for it.
         guard canAttemptStreamConnection(sessionID: sessionID, recorder: recorder),
               streamClient == nil else {
@@ -2176,11 +2443,12 @@ final class DictationViewModel: ObservableObject {
                                               "recorderCurrent": streamRecorder === recorder,
                                               "clientAlreadyAttached": streamClient != nil], session: .init(id: sessionID))
             await client.disconnect()
-            return
+            return false
         }
 
         streamClient = client
         streamConnectionNotice = nil
+        clearStreamRetryContext(abandonWalk: true)
         if phase == .connecting {
             phase = .recording
         }
@@ -2208,6 +2476,7 @@ final class DictationViewModel: ObservableObject {
                                          "server": serverURL,
                                          "backlogChunks": chunkSendQueue.depth,
                                          "sinceRecordingStartSec": sinceRecordingStartSec], session: .init(id: sessionID))
+        return true
     }
 
     /// A nil ID is reserved for backward-compatible no-ID `POST /stop` requests.
@@ -2560,6 +2829,7 @@ final class DictationViewModel: ObservableObject {
 
         case .stream:
             FileLogger.shared.info(.transcription, "stop mode: stream", session: .init(id: id))
+            clearStreamRetryContext(abandonWalk: false)
 
             fullRecordingUploadTelemetryWriter = chunkSplitterTelemetryWriter
             fullRecordingUploadTelemetry = FullRecordingUploadTelemetry(
@@ -3152,6 +3422,7 @@ final class DictationViewModel: ObservableObject {
         guard activeID == id,
               activeDictationMode == .unifiedStream,
               phase == .connecting || phase == .recording else { return }
+        clearStreamRetryContext(abandonWalk: false)
 
         let sessionRecorder = streamRecorder
         let recordedDurationMs = recordingStartTime.map {
@@ -4504,6 +4775,7 @@ final class DictationViewModel: ObservableObject {
         cancellationInProgressID = id
         serverSelectionTask?.cancel()
         serverSelectionTask = nil
+        clearStreamRetryContext(abandonWalk: true)
         streamConnectGraceSessionID = nil
         defer {
             if cancellationInProgressID == id {

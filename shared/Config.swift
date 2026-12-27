@@ -686,6 +686,9 @@ struct SharedConfig {
         static let serverProbeTimeoutSeconds: TimeInterval = 3.0
         /// Maximum time a selection round waits before ranking the probes received so far.
         static let serverProbeRoundDeadlineSeconds: TimeInterval = 0.5
+        /// Extended status-round budget when every admitted candidate is half-open.
+        /// Capped by the per-request probe timeout when that is shorter.
+        static let serverProbeHalfOpenRecoveryDeadlineSeconds: TimeInterval = 1.5
         /// Short authority check for the persisted best server at stream start.
         static let serverProbePreflightDeadlineSeconds: TimeInterval = 0.5
         /// Consecutive transport failures before opening a per-server circuit breaker.

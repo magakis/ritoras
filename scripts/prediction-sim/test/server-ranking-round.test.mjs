@@ -304,4 +304,52 @@ describe('shared server-ranking round integration', () => {
     assert.strictEqual(merged.entries[1].catalogTimestamp, 100);
     assert.strictEqual(merged.entries[1].catalog.slots[2].enabled, true);
   });
+
+  it('allows 800 ms half-open recovery for status selection without extending slot work', () => {
+    const recovered = integrate({
+      configuredServers: ['server-a'],
+      breakerEligibleServers: ['server-a'],
+      statusOutcomes: [statusOutcome('server-a', 0, { roundTripTimeMilliseconds: 800 })],
+      slotOutcomes: [slotOutcome('server-a', 0, { roundTripTimeMilliseconds: 800 })],
+      admittedKinds: ['half-open'],
+      timestamp: 100,
+    });
+
+    assert.strictEqual(recovered.dictationSelection.server, 'server-a');
+    assert.strictEqual(recovered.statusDeadlineMilliseconds, 1_500);
+    assert.deepStrictEqual(recovered.timelySlotOutcomes, []);
+    assert.strictEqual(recovered.snapshot.pinnedServer, null);
+  });
+
+  it('excludes an 800 ms status outcome from normal and mixed rounds', () => {
+    const normal = integrate({
+      statusOutcomes: [statusOutcome('server-a', 0, { roundTripTimeMilliseconds: 800 })],
+      slotOutcomes: [],
+      admittedKinds: ['closed', 'closed'],
+      timestamp: 100,
+    });
+    const mixed = integrate({
+      statusOutcomes: [statusOutcome('server-a', 0, { roundTripTimeMilliseconds: 800 })],
+      slotOutcomes: [],
+      admittedKinds: ['closed', 'half-open'],
+      timestamp: 100,
+    });
+
+    assert.strictEqual(normal.dictationSelection, null);
+    assert.strictEqual(normal.statusDeadlineMilliseconds, 500);
+    assert.strictEqual(mixed.dictationSelection, null);
+    assert.strictEqual(mixed.statusDeadlineMilliseconds, 500);
+  });
+
+  it('excludes half-open recovery outcomes past the 1.5 s budget', () => {
+    const cutoff = integrate({
+      statusOutcomes: [statusOutcome('server-a', 0, { roundTripTimeMilliseconds: 1_600 })],
+      slotOutcomes: [],
+      admittedKinds: ['half-open'],
+      timestamp: 100,
+    });
+
+    assert.strictEqual(cutoff.dictationSelection, null);
+    assert.strictEqual(cutoff.statusDeadlineMilliseconds, 1_500);
+  });
 });

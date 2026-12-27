@@ -1,7 +1,7 @@
 // Pure mirror of the app's same-round dictation and keyboard-services integration.
 
 import { selectKeyboardServicesServers } from './keyboard-services-selection.mjs';
-import { selectServer } from './server-selection.mjs';
+import { effectiveServerProbeRoundDeadline, selectServer } from './server-selection.mjs';
 
 const TELEMETRY_SCHEMA_VERSION = 1;
 const TELEMETRY_MAXIMUM_SERVER_COUNT = 64;
@@ -147,14 +147,24 @@ export function integrateServerRankingRound({
   previousSnapshot = null,
   previousCatalog = null,
   deadlineMilliseconds = 500,
+  statusDeadlineMilliseconds = deadlineMilliseconds,
+  timeoutMilliseconds = 3_000,
+  admittedKinds = [],
+  halfOpenRecoveryDeadlineMilliseconds = 1_500,
   timestamp,
 }) {
   const servers = normalizeUniqueServers(configuredServers);
   const breakerOpen = new Set(normalizeUniqueServers(breakerOpenServers));
   const probeTargets = new Set(selectSlotProbeTargets(servers, breakerEligibleServers));
+  const effectiveStatusDeadlineMilliseconds = effectiveServerProbeRoundDeadline({
+    deadlineMilliseconds: statusDeadlineMilliseconds,
+    timeoutMilliseconds,
+    admittedKinds,
+    halfOpenRecoveryDeadlineMilliseconds,
+  });
   const timelyStatusOutcomes = statusOutcomes.filter(outcome => (
     outcome.completion === 'response'
-    && outcome.roundTripTimeMilliseconds <= deadlineMilliseconds
+    && outcome.roundTripTimeMilliseconds <= effectiveStatusDeadlineMilliseconds
   ));
   const dictationSelection = selectServer(timelyStatusOutcomes);
   const configuredIndexByServer = new Map(servers.map((server, index) => [server, index]));
@@ -227,6 +237,7 @@ export function integrateServerRankingRound({
     dictationSelection,
     slotProbeTargets: [...probeTargets],
     timelySlotOutcomes,
+    statusDeadlineMilliseconds: effectiveStatusDeadlineMilliseconds,
     snapshot,
     snapshotChanged,
     catalog,
